@@ -24,3 +24,9 @@ Full texts are available from each crate's repository or crates.io. This file is
 - **Yara-Rules/rules** — GPL-2.0. Rule files are downloaded at run time (not bundled), filtered and compiled locally. https://github.com/Yara-Rules/rules
 - **ReversingLabs YARA rules** — MIT, Copyright (c) 2020 ReversingLabs. Downloaded at run time, not bundled. https://github.com/reversinglabs/reversinglabs-yara-rules
 - **MalwareBazaar** (abuse.ch) — hash data under CC0. Queried with the user's own free Auth-Key; the daily export is cached locally. https://bazaar.abuse.ch
+
+## Datos y servicios de terceros (v1.2.8 beta)
+
+- **Fabricantes de direcciones MAC** (`assets/oui.txt`): lista pública de asignaciones de la IEEE Registration Authority, en el formato recortado que publica el proyecto Wireshark (`manuf`, https://www.wireshark.org). Se incluye solo el prefijo y el nombre del fabricante.
+- **XposedOrNot** (https://xposedornot.com): servicio abierto y gratuito de filtraciones de datos, usado para comprobar correos. Solo se envía el correo que el usuario escribe.
+- **Have I Been Pwned – Pwned Passwords** (https://haveibeenpwned.com/API/v3#PwnedPasswords): consulta por rangos (k-anonimato); solo se envían 5 caracteres de la huella SHA-1. La comprobación de correos con Have I Been Pwned es opcional y exige una clave propia del usuario.

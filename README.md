@@ -2,7 +2,7 @@
 
 Antivirus de escritorio para Windows, escrito en Rust (eframe/egui), con ClamAV como motor principal.
 
-**Versión actual: v1.2.7 release 1 (en desarrollo)**
+**Versión actual: v1.2.8 beta (en desarrollo)**
 
 ## Qué incluye
 
@@ -11,6 +11,8 @@ Antivirus de escritorio para Windows, escrito en Rust (eframe/egui), con ClamAV 
 - Consulta de hashes SHA-256 en MalwareBazaar para descargas y análisis desde el menú contextual.
 - Protección en tiempo real, anti-ransomware, vigilancia de comportamiento y análisis de USB.
 - Bloqueo de anuncios por DNS (AdGuard DNS), con respaldo y restauración del DNS anterior y modo compatibilidad con lista de hosts.
+- Red Wi-Fi (a petición): dispositivos conectados, router (puertos y UPnP) y cambios de DNS.
+- Contraseñas filtradas: Pwned Passwords por rangos (k-anonimato) y comprobación de correos con XposedOrNot (abierto, sin clave).
 - Modo juego: menos avisos y menos recursos mientras juegas o presentas.
 - Bandeja del sistema, pantalla de bienvenida y programas de inicio.
 
@@ -35,3 +37,4 @@ El ejecutable queda en `target/release/valkorguard.exe`. `install-update.ps1` lo
 
 - La clave de MalwareBazaar (opcional) se configura en Ajustes y nunca se guarda en el repositorio.
 - Proyecto en desarrollo: puede haber cambios sin aviso entre versiones.
+

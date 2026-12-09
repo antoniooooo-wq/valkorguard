@@ -1,8 +1,8 @@
 [package]
 name = "valkorguard"
-version = "1.2.7"
+version = "1.2.8"
 edition = "2021"
-description = "Valkorguard 1.2.7 release 1"
+description = "Valkorguard 1.2.8 beta"
 publish = false
 
 [dependencies]

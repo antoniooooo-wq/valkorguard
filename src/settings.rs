@@ -137,6 +137,12 @@ pub struct Settings {
     /// Clave gratuita de abuse.ch para la lista de malware conocido (opcional).
     #[serde(default)]
     pub bazaar_key: String,
+    /// Clave de pago de Have I Been Pwned (opcional; segunda opción para comprobar correos).
+    #[serde(default)]
+    pub hibp_key: String,
+    /// Revisar la red cada 30 minutos (apagado por defecto).
+    #[serde(default)]
+    pub net_auto: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -223,6 +229,8 @@ impl Default for Settings {
             include_media: false,
             extra_engine: true,
             bazaar_key: String::new(),
+            hibp_key: String::new(),
+            net_auto: false,
         }
     }
 }

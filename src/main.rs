@@ -9,6 +9,8 @@ mod clam;
 mod dnsfilter;
 mod exclusions;
 mod game;
+mod netcheck;
+mod pwned;
 mod quarantine;
 mod ransomware;
 mod realtime;

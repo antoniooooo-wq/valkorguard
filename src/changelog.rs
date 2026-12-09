@@ -9,6 +9,19 @@ pub struct Entry {
 /// Historial de versiones, la más reciente primero.
 pub const ENTRIES: &[Entry] = &[
     Entry {
+        version: "v1.2.8 beta",
+        date: "9 dic 2026",
+        items: &[
+            "Nueva pestaña «Red Wi-Fi» en Protección: busca los dispositivos conectados a tu red (solo cuando lo pides), con IP, MAC, fabricante y nombre; recuerda los conocidos, avisa de los nuevos y deja renombrarlos",
+            "Revisa el router: puertos 23, 80, 443, 8080 y 7547, y UPnP, con avisos claros si hay Telnet o UPnP abiertos",
+            "Detecta cambios inesperados en el DNS del equipo (el DNS del bloqueo de anuncios y los que ya conocías no cuentan)",
+            "Revisión opcional cada 30 minutos, apagada por defecto",
+            "Nueva pestaña «Contraseñas» en Protección: comprueba si una contraseña apareció en filtraciones con Have I Been Pwned; solo se envían 5 caracteres de su huella y la contraseña nunca se guarda",
+            "Comprobación de correos con una clave opcional de Have I Been Pwned en Ajustes; sin clave, un botón abre haveibeenpwned.com",
+            "Con la ventana minimizada ahora también se libera la memoria que no se usa",
+        ],
+    },
+    Entry {
         version: "v1.2.7 release 1",
         date: "9 dic 2026",
         items: &[
