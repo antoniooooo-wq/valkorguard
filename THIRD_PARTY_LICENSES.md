@@ -30,3 +30,6 @@ Full texts are available from each crate's repository or crates.io. This file is
 - **Fabricantes de direcciones MAC** (`assets/oui.txt`): lista pública de asignaciones de la IEEE Registration Authority, en el formato recortado que publica el proyecto Wireshark (`manuf`, https://www.wireshark.org). Se incluye solo el prefijo y el nombre del fabricante.
 - **XposedOrNot** (https://xposedornot.com): servicio abierto y gratuito de filtraciones de datos, usado para comprobar correos. Solo se envía el correo que el usuario escribe.
 - **Have I Been Pwned – Pwned Passwords** (https://haveibeenpwned.com/API/v3#PwnedPasswords): consulta por rangos (k-anonimato); solo se envían 5 caracteres de la huella SHA-1. La comprobación de correos con Have I Been Pwned es opcional y exige una clave propia del usuario.
+- **EFF Long Wordlist** (https://www.eff.org/dice): lista de 7776 palabras para frases de contraseña, CC BY 3.0 US, © Electronic Frontier Foundation. Incluida en `assets/eff_words.txt`.
+- **DB-IP IP to Country Lite y DB-IP ASN Lite** (https://db-ip.com): CC BY 4.0. Se descargan desde db-ip.com y se actualizan cada mes; no se incluyen en el instalador. IP Geolocation by DB-IP.
+- **Feodo Tracker** (abuse.ch), **Spamhaus DROP** (The Spamhaus Project) y **lista de nodos de salida de Tor** (The Tor Project): listas abiertas de IP, descargadas en tiempo de ejecución.

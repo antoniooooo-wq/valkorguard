@@ -41,6 +41,8 @@ enum Tab {
     Game,
     Network,
     Passwords,
+    Connections,
+    Devices,
 }
 
 /// Alerta del monitor de comportamiento.
@@ -146,6 +148,8 @@ pub struct ValkorguardApp {
     adblock_tip_open: bool,
     splash_preloaded: bool,
     last_prot: Tab,
+    /// Última pestaña vista en Privacidad (Red Wi-Fi / Contraseñas filtradas).
+    last_priv: Tab,
     last_threat: Tab,
     net_report: Arc<Mutex<Option<Result<crate::netcheck::Report, String>>>>,
     net_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -156,6 +160,24 @@ pub struct ValkorguardApp {
     pw_show: bool,
     pw_res: Arc<Mutex<Option<Result<u64, String>>>>,
     pw_busy: Arc<std::sync::atomic::AtomicBool>,
+    // Generador de contraseñas (solo en memoria; nunca se guarda ni se anota).
+    gen_phrase_mode: bool,
+    gen_pw: crate::pwgen::PwOpts,
+    gen_ph: crate::pwgen::PhraseOpts,
+    gen_value: String,
+    gen_show: bool,
+    gen_clip: Option<(String, Instant)>,
+    gen_clip_cleared: bool,
+    gen_res: Arc<Mutex<Option<Result<u64, String>>>>,
+    gen_busy: Arc<std::sync::atomic::AtomicBool>,
+    conn_list: Vec<crate::conn::Conn>,
+    conn_last: Option<Instant>,
+    conn_only_susp: bool,
+    conn_show_listen: bool,
+    conn_action: Arc<Mutex<Option<Result<String, String>>>>,
+    conn_busy: Arc<std::sync::atomic::AtomicBool>,
+    dev_action: Arc<Mutex<Option<Result<String, String>>>>,
+    dev_busy: Arc<std::sync::atomic::AtomicBool>,
     mail_input: String,
     mail_xon: Arc<Mutex<Option<Result<Vec<crate::pwned::Breach>, String>>>>,
     mail_hibp: Arc<Mutex<Option<Result<Vec<crate::pwned::Breach>, String>>>>,
@@ -245,6 +267,8 @@ pub struct ValkorguardApp {
 
 impl ValkorguardApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, standalone: bool, awaiting_splash: bool) -> Self {
+        crate::altgr::set_ctx(cc.egui_ctx.clone());
+        crate::altgr::install();
         theme::apply(&cc.egui_ctx);
         let logo = Some(load_logo(&cc.egui_ctx));
         let info = load_info();
@@ -341,6 +365,15 @@ impl ValkorguardApp {
             adblock_tip_open: false,
             splash_preloaded: false,
             last_prot: Tab::Realtime,
+            last_priv: Tab::Network,
+            conn_list: Vec::new(),
+            conn_last: None,
+            conn_only_susp: false,
+            conn_show_listen: false,
+            conn_action: Arc::new(Mutex::new(None)),
+            conn_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dev_action: Arc::new(Mutex::new(None)),
+            dev_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_threat: Tab::Threats,
             net_report: Arc::new(Mutex::new(None)),
             net_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -351,6 +384,15 @@ impl ValkorguardApp {
             pw_show: false,
             pw_res: Arc::new(Mutex::new(None)),
             pw_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gen_phrase_mode: false,
+            gen_pw: crate::pwgen::PwOpts::default(),
+            gen_ph: crate::pwgen::PhraseOpts::default(),
+            gen_value: String::new(),
+            gen_show: true,
+            gen_clip: None,
+            gen_clip_cleared: false,
+            gen_res: Arc::new(Mutex::new(None)),
+            gen_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             mail_input: String::new(),
             mail_xon: Arc::new(Mutex::new(None)),
             mail_hibp: Arc::new(Mutex::new(None)),
@@ -2533,7 +2575,42 @@ impl ValkorguardApp {
 }
 
 impl eframe::App for ValkorguardApp {
+    fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
+        // AltGr llega como Ctrl+Alt y egui descarta ese texto: se lo entregamos nosotros.
+        for c in crate::altgr::drain() {
+            let s = c.to_string();
+            let dup = raw_input.events.iter().any(|e| matches!(e, egui::Event::Text(t) if *t == s));
+            if !dup {
+                raw_input.events.push(egui::Event::Text(s));
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Cámara y micrófono: revisar cada 3 s si alguna app los usa y avisar.
+        {
+            static LAST_PRIV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let last = LAST_PRIV.load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) >= 3 {
+                LAST_PRIV.store(now, std::sync::atomic::Ordering::Relaxed);
+                for n in crate::privacy::poll() {
+                    tray::toast(&n);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(3));
+        }
+        // Portapapeles: borrar la contraseña copiada a los 30 s (solo si sigue ahí).
+        if let Some((secret, at)) = &self.gen_clip {
+            let el = at.elapsed();
+            if el >= Duration::from_secs(30) {
+                crate::pwgen::clipboard_clear_if(secret);
+                self.gen_clip = None;
+                self.gen_clip_cleared = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(30) - el + Duration::from_millis(200));
+            }
+        }
         if self.first_frame && self.standalone {
             self.first_frame = false;
             tray::apply_window_icons();
@@ -2757,8 +2834,11 @@ impl eframe::App for ValkorguardApp {
         style.visuals.panel_fill = theme::BG;
         ctx.set_style(style);
 
-        if matches!(self.tab, Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb | Tab::Network | Tab::Passwords) {
+        if matches!(self.tab, Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb) {
             self.last_prot = self.tab;
+        }
+        if matches!(self.tab, Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices) {
+            self.last_priv = self.tab;
         }
         if matches!(self.tab, Tab::Threats | Tab::Quarantine) {
             self.last_threat = self.tab;
@@ -2792,7 +2872,7 @@ impl eframe::App for ValkorguardApp {
                 match self.tab {
                     Tab::Home => self.ui_home(ui),
                     Tab::Scan => self.ui_scan(ui),
-                    Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb | Tab::Network | Tab::Passwords => {
+                    Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb => {
                         let usb_n = None;
                         let beh_n = self.beh_pending();
                         self.ui_group_tabs(
@@ -2803,8 +2883,6 @@ impl eframe::App for ValkorguardApp {
                                 (Tab::Ransomware, "Anti-ransomware", if self.ransom_alert.is_some() { Some(1) } else { None }),
                                 (Tab::Behavior, "Comportamiento", if beh_n > 0 { Some(beh_n) } else { None }),
                                 (Tab::Usb, "USB", usb_n),
-                                (Tab::Network, "Red Wi-Fi", None),
-                                (Tab::Passwords, "Contraseñas", None),
                             ],
                         );
                         self.grouped = true;
@@ -2812,9 +2890,27 @@ impl eframe::App for ValkorguardApp {
                             Tab::Realtime => self.ui_realtime(ui),
                             Tab::Ransomware => self.ui_ransomware(ui),
                             Tab::Behavior => self.ui_behavior(ui),
-                            Tab::Network => self.ui_network(ui),
-                            Tab::Passwords => self.ui_passwords(ui),
                             _ => self.ui_usb(ui),
+                        }
+                        self.grouped = false;
+                    }
+                    Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices => {
+                        self.ui_group_tabs(
+                            ui,
+                            "Privacidad",
+                            &[
+                                (Tab::Network, "Red Wi-Fi", None),
+                                (Tab::Connections, "Conexiones", None),
+                                (Tab::Passwords, "Contraseñas filtradas", None),
+                                (Tab::Devices, "Cámara y micrófono", None),
+                            ],
+                        );
+                        self.grouped = true;
+                        match self.tab {
+                            Tab::Network => self.ui_network(ui),
+                            Tab::Connections => self.ui_connections(ui),
+                            Tab::Devices => self.ui_devices(ui),
+                            _ => self.ui_passwords(ui),
                         }
                         self.grouped = false;
                     }
@@ -2912,11 +3008,12 @@ impl ValkorguardApp {
         let beh_n = self.beh_pending();
         let prot_red = beh_n + if self.ransom_alert.is_some() { 1 } else { 0 };
         let layers_off = !self.missing_layers().is_empty() || !self.protection_on;
-        let in_prot = matches!(self.tab, Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb | Tab::Network | Tab::Passwords);
+        let in_prot = matches!(self.tab, Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb);
+        let in_priv = matches!(self.tab, Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices);
         let in_threats = matches!(self.tab, Tab::Threats | Tab::Quarantine);
         let usb_busy = crate::usb::active().is_some() && self.busy();
         // (destino, activo, icono, nombre, contador, punto de aviso, ocupado)
-        let items: [(Tab, bool, &str, &str, Option<usize>, Option<Color32>, bool); 7] = [
+        let items: [(Tab, bool, &str, &str, Option<usize>, Option<Color32>, bool); 8] = [
             (Tab::Home, self.tab == Tab::Home, ico::HOUSE, "Inicio", None, None, false),
             (Tab::Scan, self.tab == Tab::Scan, ico::MAGNIFYING_GLASS, "Escanear", None, None, false),
             (
@@ -2928,6 +3025,7 @@ impl ValkorguardApp {
                 if prot_red == 0 && layers_off { Some(theme::AMBER) } else { None },
                 usb_busy,
             ),
+            (self.last_priv, in_priv, ico::FINGERPRINT, "Privacidad", None, None, false),
             (self.last_threat, in_threats, ico::WARNING, "Amenazas", if open_n > 0 { Some(open_n) } else { None }, None, false),
             (Tab::Adblock, self.tab == Tab::Adblock, ico::PROHIBIT, "Bloqueo de anuncios", None, None, false),
             (Tab::Game, self.tab == Tab::Game, ico::GAME_CONTROLLER, "Modo juego", None, if crate::game::is_active() { Some(theme::GREEN) } else { None }, false),
@@ -2941,7 +3039,7 @@ impl ValkorguardApp {
         let nav_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), nav_h));
         let bottom_rect = Rect::from_min_max(pos2(full.min.x, (full.max.y - bottom_h).max(nav_rect.max.y + 8.0)), full.max);
         let gap = 2.0;
-        let item_h = ((nav_h - gap * 6.0) / 7.0).clamp(28.0, 36.0);
+        let item_h = ((nav_h - gap * (items.len() as f32 - 1.0)) / items.len() as f32).clamp(26.0, 36.0);
         ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (dest, active, icon, label, badge, dot, spin) in items {
@@ -3474,6 +3572,518 @@ impl ValkorguardApp {
                 });
             }
         }
+        self.ui_generator(ui);
+    }
+
+    fn gen_regenerate(&mut self) {
+        let r = if self.gen_phrase_mode {
+            crate::pwgen::passphrase(&self.gen_ph)
+        } else {
+            crate::pwgen::password(&self.gen_pw)
+        };
+        self.gen_value = r.unwrap_or_default();
+        if let Ok(mut g) = self.gen_res.lock() {
+            *g = None;
+        }
+    }
+
+    /// Generador de contraseñas seguras (Privacidad › Contraseñas filtradas).
+    fn ui_generator(&mut self, ui: &mut Ui) {
+        use std::sync::atomic::Ordering as AO;
+        if self.gen_value.is_empty() {
+            self.gen_regenerate();
+        }
+        ui.add_space(20.0);
+        ui.label(RichText::new("Generador de contraseñas").size(16.0).color(theme::TEXT).strong());
+        ui.add_space(8.0);
+        let mut changed = false;
+        let gen_busy = self.gen_busy.load(AO::SeqCst);
+        let (mut do_copy, mut do_check, mut do_new) = (false, false, false);
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            // Modo: contraseña aleatoria o frase de contraseña
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if seg_btn(ui, "", "Contraseña", !self.gen_phrase_mode, Seg::Left) && self.gen_phrase_mode {
+                    self.gen_phrase_mode = false;
+                    changed = true;
+                }
+                if seg_btn(ui, "", "Frase de contraseña", self.gen_phrase_mode, Seg::Right) && !self.gen_phrase_mode {
+                    self.gen_phrase_mode = true;
+                    changed = true;
+                }
+            });
+            ui.add_space(12.0);
+
+            // Resultado
+            let avail = ui.available_width();
+            Frame::new()
+                .fill(theme::BG)
+                .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(avail - 26.0);
+                    let shown = if self.gen_show { self.gen_value.clone() } else { "•".repeat(self.gen_value.chars().count().min(64)) };
+                    ui.add(
+                        egui::Label::new(RichText::new(shown).size(17.0).color(theme::TEXT).family(FontFamily::Monospace)).wrap(),
+                    );
+                });
+            ui.add_space(10.0);
+
+            // Fuerza (bits de entropía)
+            let bits = if self.gen_phrase_mode { crate::pwgen::passphrase_bits(&self.gen_ph) } else { crate::pwgen::password_bits(&self.gen_pw) };
+            let (lvl, idx) = crate::pwgen::strength_label(bits);
+            let col = match idx {
+                0 => theme::RED,
+                1 => theme::AMBER,
+                _ => theme::GREEN,
+            };
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(220.0, 6.0), Sense::hover());
+                ui.painter().rect_filled(bar, CornerRadius::same(3), theme::BTN);
+                let frac = ((bits / 128.0) as f32).clamp(0.04, 1.0);
+                let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height()));
+                ui.painter().rect_filled(fill, CornerRadius::same(3), col);
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("{lvl} · {} bits", bits.round() as i64)).size(13.0).color(col));
+            });
+            ui.add_space(12.0);
+
+            // Acciones
+            ui.horizontal(|ui| {
+                if action_btn(ui, ico::COPY, "Copiar", true, !self.gen_value.is_empty(), Some(130.0)) {
+                    do_copy = true;
+                }
+                if action_btn(ui, ico::ARROWS_CLOCKWISE, "Generar otra", false, true, Some(150.0)) {
+                    do_new = true;
+                }
+                if action_btn(ui, ico::KEY, if gen_busy { "Comprobando…" } else { "Comprobar si está filtrada" }, false, !gen_busy && !self.gen_value.is_empty(), Some(230.0)) {
+                    do_check = true;
+                }
+            });
+            if let Some((_, at)) = &self.gen_clip {
+                let left = 30u64.saturating_sub(at.elapsed().as_secs());
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Copiada. El portapapeles se borrará en {left} s.")).size(12.5).color(theme::MUTED));
+            } else if self.gen_clip_cleared {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Portapapeles borrado.").size(12.5).color(theme::MUTED));
+            }
+            let res = self.gen_res.lock().ok().and_then(|g| g.clone());
+            if gen_busy {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(RichText::new("Consultando…").size(13.0).color(theme::MUTED));
+                });
+            } else if let Some(r) = res {
+                ui.add_space(8.0);
+                match r {
+                    Ok(0) => { ui.label(RichText::new("No aparece en filtraciones conocidas.").size(13.5).color(theme::GREEN).strong()); }
+                    Ok(n) => { ui.label(RichText::new(format!("Apareció {} veces en filtraciones. Genera otra.", format_number(n))).size(13.5).color(theme::RED).strong()); }
+                    Err(e) => { ui.label(RichText::new(e).size(13.0).color(theme::AMBER)); }
+                }
+            }
+            ui.add_space(14.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, theme::CARD_BORDER));
+            ui.add_space(12.0);
+
+            // Opciones
+            if !self.gen_phrase_mode {
+                let mut len = self.gen_pw.len as u32;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Longitud").size(13.5).color(theme::TEXT));
+                    ui.add_space(8.0);
+                    if ui.add(egui::Slider::new(&mut len, 8..=64)).changed() {
+                        self.gen_pw.len = len as usize;
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    for (flag, label) in [
+                        (&mut self.gen_pw.upper, "Mayúsculas (A-Z)"),
+                        (&mut self.gen_pw.lower, "Minúsculas (a-z)"),
+                        (&mut self.gen_pw.digits, "Números (0-9)"),
+                        (&mut self.gen_pw.symbols, "Símbolos (!@#…)"),
+                    ] {
+                        if ui.checkbox(flag, RichText::new(label).size(13.0)).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                if ui.checkbox(&mut self.gen_pw.avoid_similar, RichText::new("Evitar caracteres parecidos (l, 1, I, O, 0, |)").size(13.0)).changed() {
+                    changed = true;
+                }
+                if !(self.gen_pw.upper || self.gen_pw.lower || self.gen_pw.digits || self.gen_pw.symbols) {
+                    self.gen_pw.lower = true;
+                    changed = true;
+                }
+            } else {
+                let mut n = self.gen_ph.words as u32;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Número de palabras").size(13.5).color(theme::TEXT));
+                    ui.add_space(8.0);
+                    if ui.add(egui::Slider::new(&mut n, 3..=12)).changed() {
+                        self.gen_ph.words = n as usize;
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.label(RichText::new("Separador").size(13.0).color(theme::MUTED));
+                    for (c, label) in [('-', "Guion  -"), ('.', "Punto  ."), ('_', "Guion bajo  _"), (' ', "Espacio")] {
+                        if ui.radio(self.gen_ph.sep == c, RichText::new(label).size(13.0)).clicked() && self.gen_ph.sep != c {
+                            self.gen_ph.sep = c;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    if ui.checkbox(&mut self.gen_ph.capitalize, RichText::new("Primera letra en mayúscula").size(13.0)).changed() {
+                        changed = true;
+                    }
+                    if ui.checkbox(&mut self.gen_ph.add_digit, RichText::new("Añadir un número al final").size(13.0)).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Palabras de la lista larga de la EFF (7776 palabras, código abierto, CC BY 3.0). Cada palabra suma unos 12,9 bits.")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Se usa el generador aleatorio seguro del sistema. Lo generado no se guarda ni se anota en ningún registro.")
+                        .size(12.0)
+                        .color(theme::MUTED),
+                )
+                .wrap(),
+            );
+        });
+
+        if do_new || changed {
+            self.gen_regenerate();
+        }
+        if do_copy && !self.gen_value.is_empty() {
+            ui.ctx().copy_text(self.gen_value.clone());
+            self.gen_clip = Some((self.gen_value.clone(), Instant::now()));
+            self.gen_clip_cleared = false;
+        }
+        if do_check && !gen_busy && !self.gen_value.is_empty() {
+            let pw = self.gen_value.clone();
+            self.gen_busy.store(true, AO::SeqCst);
+            if let Ok(mut g) = self.gen_res.lock() {
+                *g = None;
+            }
+            let (busy, slot, ctx) = (self.gen_busy.clone(), self.gen_res.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let r = crate::pwned::password_count(&pw);
+                drop(pw);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(r);
+                }
+                busy.store(false, AO::SeqCst);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn ui_connections(&mut self, ui: &mut Ui) {
+        use std::sync::atomic::Ordering as AO;
+        self.ui_page_title(ui, "Conexiones", "Qué programas se conectan a internet y a qué país. Se actualiza cada 2 s solo mientras ves esta pestaña.");
+        let due = self.conn_last.map(|t| t.elapsed() >= Duration::from_secs(2)).unwrap_or(true);
+        if due {
+            self.conn_list = crate::conn::snapshot();
+            self.conn_last = Some(Instant::now());
+            let ctx = ui.ctx().clone();
+            crate::conn::ensure_data(move || ctx.request_repaint());
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+
+        let total = self.conn_list.iter().filter(|c| c.remote_ip.is_some()).count();
+        let susp = self.conn_list.iter().filter(|c| c.suspicious()).count();
+        let busy = self.conn_busy.load(AO::SeqCst);
+        let mut action: Option<(String, bool)> = None;
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{total} conexiones activas")).size(14.0).color(theme::TEXT).strong());
+                ui.add_space(10.0);
+                if susp > 0 {
+                    ui.label(RichText::new(format!("{susp} sospechosas")).size(13.5).color(theme::AMBER));
+                } else {
+                    ui.label(RichText::new("ninguna sospechosa").size(13.5).color(theme::GREEN));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut self.conn_show_listen, RichText::new("Mostrar puertos en escucha y UDP").size(12.5));
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.conn_only_susp, RichText::new("Solo sospechosas").size(12.5));
+                });
+            });
+            if let Some(r) = self.conn_action.lock().ok().and_then(|g| g.clone()) {
+                ui.add_space(6.0);
+                match r {
+                    Ok(m) => { ui.label(RichText::new(m).size(13.0).color(theme::GREEN)); }
+                    Err(e) => { ui.label(RichText::new(e).size(13.0).color(theme::AMBER)); }
+                }
+            }
+            if busy {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(RichText::new("Esperando el permiso de administrador…").size(13.0).color(theme::MUTED));
+                });
+            }
+            ui.add_space(10.0);
+            let blocked = crate::conn::blocked_ips();
+            // Cabecera
+            let w = ui.available_width();
+            let cols = [0.0, w * 0.17, w * 0.43, w * 0.66, w - 92.0];
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+            for (x, t) in [(cols[0], "Programa"), (cols[1], "Destino"), (cols[2], "País / organización"), (cols[3], "Estado"), (cols[4], "")] {
+                ui.painter().text(pos2(hr.left() + x + 4.0, hr.center().y), egui::Align2::LEFT_CENTER, t, FontId::proportional(12.0), theme::DIM);
+            }
+            ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, theme::CARD_BORDER));
+            let fit_ctx = ui.ctx().clone();
+            let fit = |t: &str, font: FontId, max_w: f32| -> String {
+                let width = |x: &str| fit_ctx.fonts(|f| f.layout_no_wrap(x.to_string(), font.clone(), theme::TEXT).size().x);
+                if width(t) <= max_w {
+                    return t.to_string();
+                }
+                let chars: Vec<char> = t.chars().collect();
+                let mut n = chars.len();
+                while n > 1 {
+                    n -= 1;
+                    let cand: String = chars[..n].iter().collect::<String>() + "…";
+                    if width(&cand) <= max_w {
+                        return cand;
+                    }
+                }
+                "…".to_string()
+            };
+            let mut shown = 0;
+            for c in &self.conn_list {
+                if self.conn_only_susp && !c.suspicious() {
+                    continue;
+                }
+                if c.remote_ip.is_none() && !self.conn_show_listen {
+                    continue;
+                }
+                shown += 1;
+                // Líneas de la columna «Estado»: estado + avisos, ajustadas al ancho de la columna.
+                let st = if c.remote_ip.is_none() && c.proto == "UDP" { "UDP".to_string() } else { c.state.to_string() };
+                let flag_w = (cols[4] - cols[3] - 12.0).max(60.0);
+                let flag_lines: Vec<String> = c
+                    .flags
+                    .iter()
+                    .flat_map(|f| {
+                        ui.painter()
+                            .layout(f.clone(), FontId::proportional(11.5), theme::AMBER, flag_w)
+                            .rows
+                            .iter()
+                            .map(|r| r.text().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let extra = if st.is_empty() { flag_lines.len() } else { flag_lines.len() + 1 };
+                let h = (22.0 + 16.0 * extra.max(2) as f32).max(44.0);
+                let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                let top = r.top() + 11.0;
+                let p = ui.painter();
+                let name_col = if c.suspicious() { theme::AMBER } else { theme::TEXT };
+                let proc_fit = fit(&c.process, FontId::proportional(13.0), cols[1] - cols[0] - 10.0);
+                p.text(pos2(r.left() + cols[0] + 4.0, top), egui::Align2::LEFT_TOP, proc_fit, FontId::proportional(13.0), name_col);
+                p.text(pos2(r.left() + cols[0] + 4.0, top + 16.0), egui::Align2::LEFT_TOP, format!("PID {}", c.pid), FontId::proportional(11.0), theme::DIM);
+                let dest = match c.remote_ip {
+                    Some(ip) => format!("{ip}:{}", c.remote_port),
+                    None => c.local.clone(),
+                };
+                let dest_fit = fit(&format!("{}  {dest}", c.proto), FontId::proportional(12.5), cols[2] - cols[1] - 12.0);
+                p.text(pos2(r.left() + cols[1] + 4.0, top), egui::Align2::LEFT_TOP, dest_fit, FontId::proportional(12.5), theme::TEXT);
+                let geo = if c.country.is_empty() && c.asn.is_empty() { "—".to_string() } else if c.asn.is_empty() { c.country.clone() } else if c.country.is_empty() { c.asn.clone() } else { format!("{}\n{}", c.country, c.asn) };
+                let mut y = top;
+                let geo_w = cols[3] - cols[2] - 12.0;
+                for line in geo.lines() {
+                    let short = fit(line, FontId::proportional(12.0), geo_w);
+                    p.text(pos2(r.left() + cols[2] + 4.0, y), egui::Align2::LEFT_TOP, short, FontId::proportional(12.0), theme::MUTED);
+                    y += 15.0;
+                }
+                let mut fy = top;
+                if !st.is_empty() {
+                    p.text(pos2(r.left() + cols[3] + 4.0, fy), egui::Align2::LEFT_TOP, &st, FontId::proportional(12.0), theme::MUTED);
+                    fy += 16.0;
+                }
+                for f in &flag_lines {
+                    p.text(pos2(r.left() + cols[3] + 4.0, fy), egui::Align2::LEFT_TOP, f, FontId::proportional(11.5), theme::AMBER);
+                    fy += 16.0;
+                }
+                if let Some(ip) = c.remote_ip {
+                    let ips = ip.to_string();
+                    let is_blocked = blocked.iter().any(|b| *b == ips);
+                    let bw = 96.0;
+                    let brect = Rect::from_min_size(pos2(r.right() - bw, r.top() + 6.0), Vec2::new(bw - 4.0, 28.0));
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(brect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                    let label = if is_blocked { "Desbloquear" } else { "Bloquear" };
+                    if text_btn(&mut child, label, if is_blocked { theme::MUTED } else { theme::ACCENT }) && !busy {
+                        action = Some((ips, !is_blocked));
+                    }
+                }
+                ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, theme::CARD_BORDER));
+            }
+            if shown == 0 {
+                ui.add_space(10.0);
+                ui.label(RichText::new("No hay conexiones que mostrar.").size(13.0).color(theme::MUTED));
+            }
+        });
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{} · Listas abiertas: Feodo Tracker (abuse.ch), Spamhaus DROP y nodos de salida de Tor. «Bloquear» crea una regla en el Firewall de Windows (pide permiso de administrador).",
+                    crate::conn::data_status()
+                ))
+                .size(11.5)
+                .color(theme::DIM),
+            )
+            .wrap(),
+        );
+        if let Some((ip, block)) = action {
+            self.conn_busy.store(true, AO::SeqCst);
+            if let Ok(mut g) = self.conn_action.lock() {
+                *g = None;
+            }
+            let (b, slot, ctx) = (self.conn_busy.clone(), self.conn_action.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let r = crate::conn::set_block(&ip, block).map(|_| {
+                    if block { format!("IP {ip} bloqueada en el Firewall de Windows.") } else { format!("IP {ip} desbloqueada.") }
+                });
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(r);
+                }
+                b.store(false, AO::SeqCst);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn ui_devices(&mut self, ui: &mut Ui) {
+        use std::sync::atomic::Ordering as AO;
+        self.ui_page_title(ui, "Cámara y micrófono", "Bloquea la cámara o el micrófono para todas las apps y entérate cuando alguna los usa.");
+        let busy = self.dev_busy.load(AO::SeqCst);
+        let mut toggle: Option<(crate::privacy::Cap, bool)> = None;
+        let using = crate::privacy::in_use();
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            for cap in [crate::privacy::Cap::Webcam, crate::privacy::Cap::Microphone] {
+                let blocked = crate::privacy::is_blocked(cap);
+                let icon = if cap == crate::privacy::Cap::Webcam { ico::WEBCAM } else { ico::MICROPHONE };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon).size(20.0).color(theme::TEXT));
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(cap.label()).size(14.5).color(theme::TEXT).strong());
+                        let (t, col) = if blocked { ("Bloqueada para todas las apps", theme::GREEN) } else { ("Permitida (según la configuración de Windows)", theme::MUTED) };
+                        let t = if cap == crate::privacy::Cap::Microphone && blocked { "Bloqueado para todas las apps" } else { t };
+                        ui.label(RichText::new(t).size(12.5).color(col));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut on = blocked;
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if toggle_switch(ui, &mut on).changed() {
+                                toggle = Some((cap, on));
+                            }
+                        });
+                        ui.label(RichText::new("Bloquear").size(13.0).color(theme::MUTED));
+                    });
+                });
+                let now: Vec<String> = using.iter().filter(|(c, _)| *c == cap).map(|(_, a)| a.clone()).collect();
+                if !now.is_empty() {
+                    ui.label(RichText::new(format!("En uso ahora: {}", now.join(", "))).size(12.5).color(theme::AMBER));
+                }
+                ui.add_space(10.0);
+            }
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(RichText::new("Esperando el permiso de administrador…").size(13.0).color(theme::MUTED));
+                });
+            }
+            if let Some(r) = self.dev_action.lock().ok().and_then(|g| g.clone()) {
+                match r {
+                    Ok(m) => { ui.label(RichText::new(m).size(13.0).color(theme::GREEN)); }
+                    Err(e) => { ui.label(RichText::new(e).size(13.0).color(theme::AMBER)); }
+                }
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new("El bloqueo cambia el permiso de Windows (ConsentStore) para este usuario y para el equipo. Al desbloquear se restaura el valor anterior. Windows pide permiso de administrador.")
+                        .size(12.0)
+                        .color(theme::MUTED),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(20.0);
+        ui.label(RichText::new("Historial de uso").size(16.0).color(theme::TEXT).strong());
+        ui.add_space(8.0);
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let h = crate::privacy::history();
+            if h.is_empty() {
+                ui.label(RichText::new("Todavía no se registró ningún uso de la cámara o el micrófono.").size(13.0).color(theme::MUTED));
+            }
+            for e in h.iter().take(40) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::privacy::fmt_time(e.start)).size(12.5).color(theme::DIM));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&e.cap).size(13.0).color(theme::TEXT));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&e.app).size(13.0).color(theme::TEXT));
+                    if let Some(end) = e.end {
+                        ui.label(RichText::new(format!("hasta {}", crate::privacy::fmt_time(end))).size(12.0).color(theme::DIM));
+                    } else {
+                        ui.label(RichText::new("en uso").size(12.0).color(theme::AMBER));
+                    }
+                });
+            }
+        });
+        if let Some((cap, block)) = toggle {
+            self.dev_busy.store(true, AO::SeqCst);
+            if let Ok(mut g) = self.dev_action.lock() {
+                *g = None;
+            }
+            let (b, slot, ctx) = (self.dev_busy.clone(), self.dev_action.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let r = crate::privacy::set_blocked(cap, block).map(|_| {
+                    let fem = cap == crate::privacy::Cap::Webcam;
+                    match (block, fem) {
+                        (true, true) => "Cámara bloqueada para todas las apps.".to_string(),
+                        (true, false) => "Micrófono bloqueado para todas las apps.".to_string(),
+                        (false, true) => "Cámara desbloqueada.".to_string(),
+                        (false, false) => "Micrófono desbloqueado.".to_string(),
+                    }
+                });
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(r);
+                }
+                b.store(false, AO::SeqCst);
+                ctx.request_repaint();
+            });
+        }
     }
 
     fn ui_game(&mut self, ui: &mut Ui) {
@@ -3599,10 +4209,10 @@ impl ValkorguardApp {
     /// Cabecera de una página con pestañas (Protección, Amenazas).
     fn ui_group_tabs(&mut self, ui: &mut Ui, title: &str, items: &[(Tab, &str, Option<usize>)]) {
         ui.label(RichText::new(title).size(26.0).color(theme::TEXT).strong());
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         let mut go = None;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 10.0;
             for (tab, label, badge) in items {
                 let text = match badge {
                     Some(n) => format!("{label} · {n}"),
@@ -3615,7 +4225,7 @@ impl ValkorguardApp {
         });
         let r = ui.available_rect_before_wrap();
         ui.painter().hline(r.x_range(), r.top() + 1.0, Stroke::new(1.0, theme::CARD_BORDER));
-        ui.add_space(14.0);
+        ui.add_space(18.0);
         if let Some(t) = go {
             self.tab = t;
         }
@@ -4905,7 +5515,7 @@ impl ValkorguardApp {
                 }
             });
             ui.label(
-                RichText::new("Los correos se comprueban sin clave con un servicio abierto. Si tienes una clave de pago de Have I Been Pwned, aparece además una segunda comprobación en Protección › Contraseñas.")
+                RichText::new("Los correos se comprueban sin clave con un servicio abierto. Si tienes una clave de pago de Have I Been Pwned, aparece además una segunda comprobación en Privacidad › Contraseñas filtradas.")
                     .size(12.0)
                     .color(theme::MUTED),
             );
@@ -5248,7 +5858,7 @@ impl ValkorguardApp {
         ui.hyperlink_to("https://bazaar.abuse.ch", "https://bazaar.abuse.ch");
         ui.add_space(10.0);
         ui.add(egui::Label::new(
-            RichText::new("Red Wi-Fi: los fabricantes salen de la lista pública de direcciones MAC de la IEEE, en el formato recortado del proyecto Wireshark. Contraseñas: Pwned Passwords de Have I Been Pwned (consulta por rangos, sin enviar la contraseña). Correos: XposedOrNot, un servicio abierto y gratuito de filtraciones (xposedornot.com).")
+            RichText::new("Red Wi-Fi: los fabricantes salen de la lista pública de direcciones MAC de la IEEE, en el formato recortado del proyecto Wireshark. Contraseñas: Pwned Passwords de Have I Been Pwned (consulta por rangos, sin enviar la contraseña). Correos: XposedOrNot, un servicio abierto y gratuito de filtraciones (xposedornot.com). Frases de contraseña: lista larga de palabras de la EFF (CC BY 3.0). Conexiones: país y ASN de DB-IP IP to Country Lite y DB-IP ASN Lite (CC BY 4.0, db-ip.com); listas abiertas de Feodo Tracker (abuse.ch), Spamhaus DROP y nodos de salida de Tor (The Tor Project).")
                 .size(13.0)
                 .color(theme::MUTED),
         ).wrap());
@@ -7423,7 +8033,7 @@ enum Seg {
 }
 
 fn seg_btn(ui: &mut Ui, icon: &str, text: &str, primary: bool, seg: Seg) -> bool {
-    let label = format!("{icon}  {text}");
+    let label = if icon.is_empty() { text.to_string() } else { format!("{icon}  {text}") };
     let fg = if primary { Color32::WHITE } else { theme::TEXT };
     let galley = ui.painter().layout_no_wrap(label, FontId::proportional(14.5), fg);
     let size = Vec2::new(galley.size().x + 36.0, 40.0);

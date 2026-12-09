@@ -1,16 +1,20 @@
 #![windows_subsystem = "windows"]
 
 mod adblock;
+mod altgr;
 mod app;
 mod bazaar;
 mod behavior;
 mod changelog;
 mod clam;
+mod conn;
 mod dnsfilter;
 mod exclusions;
 mod game;
 mod netcheck;
 mod pwned;
+mod privacy;
+mod pwgen;
 mod quarantine;
 mod ransomware;
 mod realtime;
