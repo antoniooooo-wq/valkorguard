@@ -22,6 +22,8 @@ pub const ENTRIES: &[Entry] = &[
             "Generador de contraseñas seguras en Privacidad › Contraseñas filtradas: aleatoriedad del sistema, longitud de 8 a 64, tipos de caracteres, frases con la lista de palabras de la EFF, indicador de fuerza en bits y copia que se borra del portapapeles a los 30 s",
             "Pestaña «Conexiones» en Privacidad: programas con conexiones activas, país y organización (DB-IP Lite), avisos de conexiones sospechosas y bloqueo de IP con el Firewall de Windows",
             "Pestaña «Cámara y micrófono» en Privacidad: bloqueo para todas las apps, aviso cuando una app los usa e historial de uso",
+            "La ventana ya no se puede achicar por debajo de 900 × 600; con poco ancho la barra lateral muestra solo iconos, las tarjetas y estadísticas se reordenan y los botones pasan a otra fila en vez de encimarse",
+            "Privacidad › Contraseñas filtradas reorganizada: «Comprobar» a la izquierda y «Generador» a la derecha en pantallas anchas, con campos y botones de la misma altura",
         ],
     },
     Entry {

@@ -25,6 +25,7 @@ mod splash;
 mod theme;
 mod tray;
 mod usb;
+mod vault;
 mod version;
 mod yara;
 
@@ -174,7 +175,7 @@ fn main() -> eframe::Result<()> {
     let mut vb = ViewportBuilder::default()
         .with_title(title)
         .with_inner_size(size)
-        .with_min_inner_size(Vec2::new(560.0, 620.0))
+        .with_min_inner_size(Vec2::new(900.0, 600.0))
         .with_icon(load_icon())
         .with_visible(!start_hidden);
     if show_splash {

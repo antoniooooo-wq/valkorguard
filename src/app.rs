@@ -43,6 +43,19 @@ enum Tab {
     Passwords,
     Connections,
     Devices,
+    Vault,
+}
+
+/// Formulario de una entrada de la Bodega de claves (solo en memoria).
+#[derive(Clone, Default)]
+struct VaultEdit {
+    id: Option<String>,
+    title: String,
+    user: String,
+    password: String,
+    url: String,
+    notes: String,
+    show: bool,
 }
 
 /// Alerta del monitor de comportamiento.
@@ -170,6 +183,23 @@ pub struct ValkorguardApp {
     gen_clip_cleared: bool,
     gen_res: Arc<Mutex<Option<Result<u64, String>>>>,
     gen_busy: Arc<std::sync::atomic::AtomicBool>,
+    // Bodega de claves (solo en memoria; se borra al bloquear).
+    vault: Option<crate::vault::Vault>,
+    vault_master: String,
+    vault_master2: String,
+    vault_msg: Option<(String, bool)>,
+    vault_busy: Arc<std::sync::atomic::AtomicBool>,
+    vault_result: Arc<Mutex<Option<Result<(Option<crate::vault::Vault>, String), String>>>>,
+    vault_search: String,
+    vault_sel: Option<String>,
+    vault_edit: Option<VaultEdit>,
+    vault_reveal: bool,
+    vault_confirm_delete: bool,
+    vault_last_active: Instant,
+    vault_clip: Option<(String, Instant)>,
+    vault_was_min: bool,
+    vault_hibp: Arc<Mutex<Option<(String, Result<u64, String>)>>>,
+    vault_hibp_busy: Arc<std::sync::atomic::AtomicBool>,
     conn_list: Vec<crate::conn::Conn>,
     conn_last: Option<Instant>,
     conn_only_susp: bool,
@@ -366,6 +396,22 @@ impl ValkorguardApp {
             splash_preloaded: false,
             last_prot: Tab::Realtime,
             last_priv: Tab::Network,
+            vault: None,
+            vault_master: String::new(),
+            vault_master2: String::new(),
+            vault_msg: None,
+            vault_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            vault_result: Arc::new(Mutex::new(None)),
+            vault_search: String::new(),
+            vault_sel: None,
+            vault_edit: None,
+            vault_reveal: false,
+            vault_confirm_delete: false,
+            vault_last_active: Instant::now(),
+            vault_clip: None,
+            vault_was_min: false,
+            vault_hibp: Arc::new(Mutex::new(None)),
+            vault_hibp_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             conn_list: Vec::new(),
             conn_last: None,
             conn_only_susp: false,
@@ -2600,6 +2646,29 @@ impl eframe::App for ValkorguardApp {
             }
             ctx.request_repaint_after(Duration::from_secs(3));
         }
+        // Bodega de claves: bloquear al minimizar o tras 5 minutos sin actividad.
+        {
+            let min_now = ctx.input(|i| i.viewport().minimized).unwrap_or(false) || !self.window_visible;
+            if self.vault.is_some() {
+                if min_now && !self.vault_was_min {
+                    self.vault_lock("Bodega bloqueada al minimizar.");
+                } else if self.vault_last_active.elapsed() >= Duration::from_secs(300) {
+                    self.vault_lock("Bodega bloqueada tras 5 minutos sin actividad.");
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs(300).saturating_sub(self.vault_last_active.elapsed()) + Duration::from_millis(200));
+                }
+            }
+            self.vault_was_min = min_now;
+        }
+        if let Some((secret, at)) = &self.vault_clip {
+            let el = at.elapsed();
+            if el >= Duration::from_secs(30) {
+                crate::pwgen::clipboard_clear_if(secret);
+                self.vault_clip = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(30) - el + Duration::from_millis(200));
+            }
+        }
         // Portapapeles: borrar la contraseña copiada a los 30 s (solo si sigue ahí).
         if let Some((secret, at)) = &self.gen_clip {
             let el = at.elapsed();
@@ -2837,16 +2906,18 @@ impl eframe::App for ValkorguardApp {
         if matches!(self.tab, Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb) {
             self.last_prot = self.tab;
         }
-        if matches!(self.tab, Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices) {
+        if matches!(self.tab, Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices | Tab::Vault) {
             self.last_priv = self.tab;
         }
         if matches!(self.tab, Tab::Threats | Tab::Quarantine) {
             self.last_threat = self.tab;
         }
         if !self.compact_scan {
+            let win_w = ctx.input(|i| i.viewport().inner_rect.map(|r| r.width())).unwrap_or_else(|| ctx.screen_rect().width());
+            let nav_w = if win_w < 1000.0 { 68.0 } else { 220.0 };
             egui::SidePanel::left("nav")
                 .resizable(false)
-                .exact_width(220.0)
+                .exact_width(nav_w)
                 .frame(
                     Frame::new()
                         .fill(theme::SIDEBAR)
@@ -2865,7 +2936,7 @@ impl eframe::App for ValkorguardApp {
             )
             .show(ctx, |ui| {
                 ScrollArea::vertical()
-                    .id_salt("page")
+                    .id_salt(("page", std::mem::discriminant(&self.tab)))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                 ui.set_max_width((ui.available_width() - 18.0).max(200.0));
@@ -2894,7 +2965,7 @@ impl eframe::App for ValkorguardApp {
                         }
                         self.grouped = false;
                     }
-                    Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices => {
+                    Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices | Tab::Vault => {
                         self.ui_group_tabs(
                             ui,
                             "Privacidad",
@@ -2910,6 +2981,7 @@ impl eframe::App for ValkorguardApp {
                             Tab::Network => self.ui_network(ui),
                             Tab::Connections => self.ui_connections(ui),
                             Tab::Devices => self.ui_devices(ui),
+                            Tab::Vault => self.ui_vault(ui),
                             _ => self.ui_passwords(ui),
                         }
                         self.grouped = false;
@@ -2986,20 +3058,29 @@ impl ValkorguardApp {
     }
 
     fn ui_sidebar(&mut self, ui: &mut Ui) {
+        let win_w = ui.ctx().input(|i| i.viewport().inner_rect.map(|r| r.width())).unwrap_or_else(|| ui.ctx().screen_rect().width());
+        let compact = win_w < 1000.0;
         ui.add_space(2.0);
         ui.horizontal(|ui| {
+            if compact {
+                ui.add_space(((ui.available_width() - 36.0) / 2.0).max(0.0));
+            }
             if let Some(tex) = &self.current_logo() {
                 paint_logo(ui, tex, 36.0);
             }
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(RichText::new("Valkorguard").size(15.5).color(theme::TEXT).strong());
-                ui.label(RichText::new(crate::version::DISPLAY).size(11.5).color(theme::ACCENT));
-            });
+            if !compact {
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(RichText::new("Valkorguard").size(15.5).color(theme::TEXT).strong());
+                    ui.label(RichText::new(crate::version::DISPLAY).size(11.5).color(theme::ACCENT));
+                });
+            }
         });
-        ui.add_space(4.0);
-        ui.label(RichText::new("Escanea, aísla y elimina amenazas").size(11.0).color(theme::DIM));
+        if !compact {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Escanea, aísla y elimina amenazas").size(11.0).color(theme::DIM));
+        }
         ui.add_space(8.0);
         ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, theme::SIDEBAR_LINE));
         ui.add_space(8.0);
@@ -3009,7 +3090,7 @@ impl ValkorguardApp {
         let prot_red = beh_n + if self.ransom_alert.is_some() { 1 } else { 0 };
         let layers_off = !self.missing_layers().is_empty() || !self.protection_on;
         let in_prot = matches!(self.tab, Tab::Realtime | Tab::Ransomware | Tab::Behavior | Tab::Usb);
-        let in_priv = matches!(self.tab, Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices);
+        let in_priv = matches!(self.tab, Tab::Network | Tab::Passwords | Tab::Connections | Tab::Devices | Tab::Vault);
         let in_threats = matches!(self.tab, Tab::Threats | Tab::Quarantine);
         let usb_busy = crate::usb::active().is_some() && self.busy();
         // (destino, activo, icono, nombre, contador, punto de aviso, ocupado)
@@ -3043,7 +3124,7 @@ impl ValkorguardApp {
         ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (dest, active, icon, label, badge, dot, spin) in items {
-                if nav_item_h(ui, icon, label, active, badge, dot, item_h, spin) {
+                if nav_item_c(ui, icon, label, active, badge, dot, item_h, spin, compact) {
                     self.tab = dest;
                 }
                 ui.add_space(gap);
@@ -3061,7 +3142,7 @@ impl ValkorguardApp {
                 (Tab::News, ico::NEWSPAPER, "Novedades"),
                 (Tab::About, ico::INFO, "Acerca de"),
             ] {
-                if nav_item_h(ui, icon, label, cur == dest, None, None, 32.0, false) {
+                if nav_item_c(ui, icon, label, cur == dest, None, None, 32.0, false, compact) {
                     go = Some(dest);
                 }
                 ui.add_space(2.0);
@@ -3070,7 +3151,9 @@ impl ValkorguardApp {
             // Estado: mismo margen izquierdo que los elementos de la lista (punto en la columna del icono).
             let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
             ui.painter().circle_filled(pos2(r.left() + 24.0, r.center().y), 4.0, pill_col);
-            ui.painter().text(pos2(r.left() + 44.0, r.center().y), egui::Align2::LEFT_CENTER, pill_txt, FontId::proportional(13.0), theme::MUTED);
+            if !compact {
+                ui.painter().text(pos2(r.left() + 44.0, r.center().y), egui::Align2::LEFT_CENTER, pill_txt, FontId::proportional(13.0), theme::MUTED);
+            }
         });
         if let Some(t) = go {
             self.tab = t;
@@ -3377,64 +3460,86 @@ impl ValkorguardApp {
     }
 
     fn ui_passwords(&mut self, ui: &mut Ui) {
+        self.ui_page_title(ui, "Contraseñas", "Comprueba si una contraseña o un correo aparecen en filtraciones y genera contraseñas seguras.");
+        let avail = ui.available_width();
+        if avail >= 1000.0 {
+            let gap = 16.0;
+            let right_w = ((avail - gap) * 0.44).clamp(400.0, 560.0);
+            let left_w = avail - gap - right_w;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(left_w);
+                    section_title(ui, "Comprobar");
+                    self.ui_pw_check_cards(ui);
+                });
+                ui.add_space(gap);
+                ui.allocate_ui_with_layout(Vec2::new(right_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(right_w);
+                    section_title(ui, "Generador");
+                    self.ui_generator(ui);
+                });
+            });
+        } else {
+            section_title(ui, "Comprobar");
+            self.ui_pw_check_cards(ui);
+            ui.add_space(24.0);
+            section_title(ui, "Generador");
+            self.ui_generator(ui);
+        }
+    }
+
+    /// Tarjetas de comprobación de contraseña y de correo (columna «Comprobar»).
+    fn ui_pw_check_cards(&mut self, ui: &mut Ui) {
         use std::sync::atomic::Ordering as AO;
-        self.ui_page_title(ui, "Contraseñas", "Comprueba si una contraseña o un correo aparecen en filtraciones de datos conocidas.");
-        ui.label(RichText::new("Contraseña").size(16.0).color(theme::TEXT).strong());
-        ui.add_space(8.0);
         let pw_busy = self.pw_busy.load(AO::SeqCst);
         let mut go_pw = false;
         theme::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            card_heading(ui, ico::KEY, "Contraseña");
+            ui.add_space(12.0);
+            let btn_w = 140.0;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let iw = (ui.available_width() - btn_w - 8.0).max(120.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.pw_input)
                         .password(!self.pw_show)
-                        .desired_width((ui.available_width() - 190.0).max(160.0))
+                        .desired_width(iw)
+                        .min_size(Vec2::new(iw, FIELD_H))
+                        .vertical_align(egui::Align::Center)
+                        .margin(Margin::symmetric(10, 6))
                         .hint_text("Escribe la contraseña a comprobar"),
                 );
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go_pw = true;
                 }
-                if action_btn(ui, ico::KEY, if pw_busy { "Comprobando…" } else { "Comprobar" }, true, !pw_busy && !self.pw_input.is_empty(), Some(160.0)) {
+                if form_btn(ui, ico::MAGNIFYING_GLASS, if pw_busy { "Comprobando…" } else { "Comprobar" }, true, !pw_busy && !self.pw_input.is_empty(), btn_w) {
                     go_pw = true;
                 }
             });
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.pw_show, RichText::new("Mostrar lo que escribo").size(12.5));
             ui.add_space(6.0);
-            ui.checkbox(&mut self.pw_show, RichText::new("Mostrar lo que escribo").size(13.0));
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Solo se envían los primeros 5 caracteres de la huella SHA-1 de la contraseña (método de anonimato por rangos de Have I Been Pwned). La contraseña no sale de este equipo, no se guarda y no se anota en ningún registro.")
-                        .size(12.0)
-                        .color(theme::MUTED),
-                )
-                .wrap(),
-            );
+            helper_text(ui, "Solo se envían 5 caracteres de la huella SHA-1 (anonimato por rangos de Have I Been Pwned). No se guarda ni se anota.");
             let res = self.pw_res.lock().ok().and_then(|g| g.clone());
             if pw_busy {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(14.0));
-                    ui.label(RichText::new("Consultando…").size(13.5).color(theme::MUTED));
+                    ui.label(RichText::new("Consultando…").size(13.0).color(theme::MUTED));
                 });
             } else if let Some(r) = res {
                 ui.add_space(10.0);
                 match r {
                     Ok(0) => {
-                        ui.label(RichText::new("No aparece en filtraciones conocidas.").size(14.5).color(theme::GREEN).strong());
-                        ui.label(RichText::new("Eso no la hace segura por sí sola: usa una larga y distinta en cada sitio.").size(12.5).color(theme::MUTED));
+                        ui.label(RichText::new("No aparece en filtraciones conocidas.").size(13.5).color(theme::GREEN).strong());
                     }
                     Ok(n) => {
-                        ui.label(
-                            RichText::new(format!("Apareció {} veces en filtraciones.", format_number(n)))
-                                .size(14.5)
-                                .color(theme::RED)
-                                .strong(),
-                        );
-                        ui.label(RichText::new("No la uses y cámbiala en cualquier sitio donde la tengas.").size(12.5).color(theme::MUTED));
+                        ui.label(RichText::new(format!("Apareció {} veces en filtraciones. No la uses.", format_number(n))).size(13.5).color(theme::RED).strong());
                     }
                     Err(e) => {
-                        ui.label(RichText::new(e).size(13.5).color(theme::AMBER));
+                        ui.label(RichText::new(e).size(13.0).color(theme::AMBER));
                     }
                 }
             }
@@ -3456,39 +3561,38 @@ impl ValkorguardApp {
                 ctx.request_repaint();
             });
         }
-        ui.add_space(20.0);
+        ui.add_space(16.0);
 
-        ui.label(RichText::new("Correo electrónico").size(16.0).color(theme::TEXT).strong());
-        ui.add_space(8.0);
         let st = crate::settings::load();
         let has_hibp = !st.hibp_key.trim().is_empty();
         let mail_busy = self.mail_busy.load(AO::SeqCst);
         let (mut go_xon, mut go_hibp) = (false, false);
         theme::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            card_heading(ui, ico::ENVELOPE_SIMPLE, "Correo electrónico");
+            ui.add_space(12.0);
+            let btn_w = 170.0;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let iw = (ui.available_width() - btn_w - 8.0).max(120.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.mail_input)
-                        .desired_width((ui.available_width() - 190.0).max(160.0))
+                        .desired_width(iw)
+                        .min_size(Vec2::new(iw, FIELD_H))
+                        .vertical_align(egui::Align::Center)
+                        .margin(Margin::symmetric(10, 6))
                         .hint_text("tucorreo@ejemplo.com"),
                 );
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go_xon = true;
                 }
-                if action_btn(ui, ico::ENVELOPE_SIMPLE, if mail_busy { "Comprobando…" } else { "Comprobar correo" }, true, !mail_busy && !self.mail_input.trim().is_empty(), Some(160.0)) {
+                if form_btn(ui, ico::MAGNIFYING_GLASS, if mail_busy { "Comprobando…" } else { "Comprobar correo" }, true, !mail_busy && !self.mail_input.trim().is_empty(), btn_w) {
                     go_xon = true;
                 }
             });
-            ui.add_space(6.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new("La consulta usa un servicio abierto y gratuito de filtraciones (XposedOrNot), sin clave. El correo se envía al servicio para poder buscarlo.")
-                        .size(12.0)
-                        .color(theme::MUTED),
-                )
-                .wrap(),
-            );
             ui.add_space(8.0);
+            helper_text(ui, "Usa XposedOrNot, un servicio abierto y gratuito. El correo se envía al servicio para buscarlo.");
+            ui.add_space(4.0);
             if has_hibp {
                 if link_btn(ui, "Comprobar también en Have I Been Pwned") && !mail_busy {
                     go_hibp = true;
@@ -3501,31 +3605,30 @@ impl ValkorguardApp {
                 ui.add_space(12.0);
                 match res {
                     Err(e) => {
-                        ui.label(RichText::new(format!("{title}: {e}")).size(13.5).color(theme::AMBER));
+                        ui.label(RichText::new(format!("{title}: {e}")).size(13.0).color(theme::AMBER));
                     }
                     Ok(list) if list.is_empty() => {
-                        ui.label(RichText::new(format!("{title}: este correo no aparece en filtraciones conocidas.")).size(14.0).color(theme::GREEN).strong());
+                        ui.label(RichText::new(format!("{title}: este correo no aparece en filtraciones conocidas.")).size(13.5).color(theme::GREEN).strong());
                     }
                     Ok(list) => {
                         ui.label(
                             RichText::new(format!("{title}: aparece en {} filtraciones.", list.len()))
-                                .size(14.0)
+                                .size(13.5)
                                 .color(theme::RED)
                                 .strong(),
                         );
                         ui.add_space(6.0);
+                        let w = ui.available_width();
                         for b in list.iter().take(25) {
-                            let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-                            ui.painter().text(pos2(row.left(), row.center().y), egui::Align2::LEFT_CENTER, &b.name, FontId::proportional(13.5), theme::TEXT);
-                            ui.painter().text(pos2(row.left() + 230.0, row.center().y), egui::Align2::LEFT_CENTER, &b.date, FontId::proportional(13.0), theme::MUTED);
-                            let data: String = b.data.chars().take(70).collect();
-                            ui.painter().text(pos2(row.left() + 290.0, row.center().y), egui::Align2::LEFT_CENTER, data, FontId::proportional(12.5), theme::DIM);
+                            let (row, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+                            ui.painter().text(pos2(row.left(), row.center().y), egui::Align2::LEFT_CENTER, &b.name, FontId::proportional(13.0), theme::TEXT);
+                            ui.painter().text(pos2(row.left() + w * 0.45, row.center().y), egui::Align2::LEFT_CENTER, &b.date, FontId::proportional(12.5), theme::MUTED);
                         }
                         if list.len() > 25 {
                             ui.label(RichText::new(format!("… y {} más", list.len() - 25)).size(12.5).color(theme::MUTED));
                         }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Cambia la contraseña en esos sitios y activa la verificación en dos pasos.").size(12.5).color(theme::MUTED));
+                        ui.add_space(4.0);
+                        helper_text(ui, "Cambia la contraseña en esos sitios y activa la verificación en dos pasos.");
                     }
                 }
             };
@@ -3533,7 +3636,7 @@ impl ValkorguardApp {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(14.0));
-                    ui.label(RichText::new("Consultando…").size(13.5).color(theme::MUTED));
+                    ui.label(RichText::new("Consultando…").size(13.0).color(theme::MUTED));
                 });
             } else {
                 let a = self.mail_xon.lock().ok().and_then(|g| g.clone());
@@ -3572,7 +3675,6 @@ impl ValkorguardApp {
                 });
             }
         }
-        self.ui_generator(ui);
     }
 
     fn gen_regenerate(&mut self) {
@@ -3593,15 +3695,12 @@ impl ValkorguardApp {
         if self.gen_value.is_empty() {
             self.gen_regenerate();
         }
-        ui.add_space(20.0);
-        ui.label(RichText::new("Generador de contraseñas").size(16.0).color(theme::TEXT).strong());
-        ui.add_space(8.0);
         let mut changed = false;
         let gen_busy = self.gen_busy.load(AO::SeqCst);
         let (mut do_copy, mut do_check, mut do_new) = (false, false, false);
         theme::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // Modo: contraseña aleatoria o frase de contraseña
+            // Modo
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if seg_btn(ui, "", "Contraseña", !self.gen_phrase_mode, Seg::Left) && self.gen_phrase_mode {
@@ -3613,25 +3712,38 @@ impl ValkorguardApp {
                     changed = true;
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(16.0);
 
-            // Resultado
+            // Resultado grande en monoespaciada, con copiar y regenerar dentro
             let avail = ui.available_width();
             Frame::new()
                 .fill(theme::BG)
                 .stroke(Stroke::new(1.0, theme::CARD_BORDER))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(12, 10))
+                .inner_margin(Margin { left: 14, right: 6, top: 6, bottom: 6 })
                 .show(ui, |ui| {
-                    ui.set_min_width(avail - 26.0);
-                    let shown = if self.gen_show { self.gen_value.clone() } else { "•".repeat(self.gen_value.chars().count().min(64)) };
-                    ui.add(
-                        egui::Label::new(RichText::new(shown).size(17.0).color(theme::TEXT).family(FontFamily::Monospace)).wrap(),
-                    );
+                    ui.set_min_width(avail - 22.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let text_w = (ui.available_width() - 2.0 * 36.0 - 12.0).max(80.0);
+                        let shown = if self.gen_show { self.gen_value.clone() } else { "•".repeat(self.gen_value.chars().count().min(64)) };
+                        ui.allocate_ui_with_layout(Vec2::new(text_w, 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(text_w);
+                            ui.add(egui::Label::new(RichText::new(shown).size(19.0).color(theme::TEXT).family(FontFamily::Monospace)).wrap());
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_btn(ui, ico::ARROWS_CLOCKWISE, "Generar otra") {
+                                do_new = true;
+                            }
+                            if icon_btn(ui, ico::COPY, "Copiar") && !self.gen_value.is_empty() {
+                                do_copy = true;
+                            }
+                        });
+                    });
                 });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // Fuerza (bits de entropía)
+            // Fuerza
             let bits = if self.gen_phrase_mode { crate::pwgen::passphrase_bits(&self.gen_ph) } else { crate::pwgen::password_bits(&self.gen_pw) };
             let (lvl, idx) = crate::pwgen::strength_label(bits);
             let col = match idx {
@@ -3639,36 +3751,106 @@ impl ValkorguardApp {
                 1 => theme::AMBER,
                 _ => theme::GREEN,
             };
+            let label = format!("{lvl} · {} bits", bits.round() as i64);
+            let lw = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(13.0), col).size().x;
             ui.horizontal(|ui| {
-                let (bar, _) = ui.allocate_exact_size(Vec2::new(220.0, 6.0), Sense::hover());
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let bw = (ui.available_width() - lw - 10.0).max(80.0);
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(bw, 6.0), Sense::hover());
                 ui.painter().rect_filled(bar, CornerRadius::same(3), theme::BTN);
                 let frac = ((bits / 128.0) as f32).clamp(0.04, 1.0);
                 let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac, bar.height()));
                 ui.painter().rect_filled(fill, CornerRadius::same(3), col);
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("{lvl} · {} bits", bits.round() as i64)).size(13.0).color(col));
-            });
-            ui.add_space(12.0);
-
-            // Acciones
-            ui.horizontal(|ui| {
-                if action_btn(ui, ico::COPY, "Copiar", true, !self.gen_value.is_empty(), Some(130.0)) {
-                    do_copy = true;
-                }
-                if action_btn(ui, ico::ARROWS_CLOCKWISE, "Generar otra", false, true, Some(150.0)) {
-                    do_new = true;
-                }
-                if action_btn(ui, ico::KEY, if gen_busy { "Comprobando…" } else { "Comprobar si está filtrada" }, false, !gen_busy && !self.gen_value.is_empty(), Some(230.0)) {
-                    do_check = true;
-                }
+                ui.label(RichText::new(label).size(13.0).color(col));
             });
             if let Some((_, at)) = &self.gen_clip {
                 let left = 30u64.saturating_sub(at.elapsed().as_secs());
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(RichText::new(format!("Copiada. El portapapeles se borrará en {left} s.")).size(12.5).color(theme::MUTED));
             } else if self.gen_clip_cleared {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(RichText::new("Portapapeles borrado.").size(12.5).color(theme::MUTED));
+            }
+            ui.add_space(16.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, theme::CARD_BORDER));
+            ui.add_space(16.0);
+
+            // Opciones
+            if !self.gen_phrase_mode {
+                let mut len = self.gen_pw.len as u32;
+                slider_row(ui, "Longitud", &mut len, 8..=64, &mut changed, |v| v.to_string());
+                if changed {
+                    self.gen_pw.len = len as usize;
+                }
+                ui.add_space(12.0);
+                // 4 tipos en cuadrícula 2x2
+                let w = ui.available_width();
+                let half = (w - 12.0) / 2.0;
+                {
+                let opts: [(&mut bool, &str); 4] = [
+                    (&mut self.gen_pw.upper, "Mayúsculas (A-Z)"),
+                    (&mut self.gen_pw.lower, "Minúsculas (a-z)"),
+                    (&mut self.gen_pw.digits, "Números (0-9)"),
+                    (&mut self.gen_pw.symbols, "Símbolos (!@#…)"),
+                ];
+                let mut it = opts.into_iter();
+                for _ in 0..2 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for _ in 0..2 {
+                            if let Some((flag, label)) = it.next() {
+                                ui.allocate_ui_with_layout(Vec2::new(half, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    if ui.checkbox(flag, RichText::new(label).size(13.0)).changed() {
+                                        changed = true;
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                }
+                if ui.checkbox(&mut self.gen_pw.avoid_similar, RichText::new("Evitar caracteres parecidos (l, 1, I, O, 0, |)").size(13.0)).changed() {
+                    changed = true;
+                }
+                if !(self.gen_pw.upper || self.gen_pw.lower || self.gen_pw.digits || self.gen_pw.symbols) {
+                    self.gen_pw.lower = true;
+                    changed = true;
+                }
+            } else {
+                let mut n = self.gen_ph.words as u32;
+                slider_row(ui, "Número de palabras", &mut n, 3..=12, &mut changed, |v| v.to_string());
+                if changed {
+                    self.gen_ph.words = n as usize;
+                }
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    ui.label(RichText::new("Separador").size(13.0).color(theme::MUTED));
+                    for (c, label) in [('-', "Guion  -"), ('.', "Punto  ."), ('_', "Guion bajo  _"), (' ', "Espacio")] {
+                        if ui.radio(self.gen_ph.sep == c, RichText::new(label).size(13.0)).clicked() && self.gen_ph.sep != c {
+                            self.gen_ph.sep = c;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    if ui.checkbox(&mut self.gen_ph.capitalize, RichText::new("Primera letra en mayúscula").size(13.0)).changed() {
+                        changed = true;
+                    }
+                    if ui.checkbox(&mut self.gen_ph.add_digit, RichText::new("Añadir un número al final").size(13.0)).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                helper_text(ui, "Palabras de la lista larga de la EFF (7776 palabras, código abierto).");
+            }
+
+            ui.add_space(16.0);
+            if form_btn(ui, ico::MAGNIFYING_GLASS, if gen_busy { "Comprobando…" } else { "Comprobar si está filtrada" }, false, !gen_busy && !self.gen_value.is_empty(), 230.0) {
+                do_check = true;
             }
             let res = self.gen_res.lock().ok().and_then(|g| g.clone());
             if gen_busy {
@@ -3680,98 +3862,13 @@ impl ValkorguardApp {
             } else if let Some(r) = res {
                 ui.add_space(8.0);
                 match r {
-                    Ok(0) => { ui.label(RichText::new("No aparece en filtraciones conocidas.").size(13.5).color(theme::GREEN).strong()); }
-                    Ok(n) => { ui.label(RichText::new(format!("Apareció {} veces en filtraciones. Genera otra.", format_number(n))).size(13.5).color(theme::RED).strong()); }
+                    Ok(0) => { ui.label(RichText::new("No aparece en filtraciones conocidas.").size(13.0).color(theme::GREEN).strong()); }
+                    Ok(n) => { ui.label(RichText::new(format!("Apareció {} veces en filtraciones. Genera otra.", format_number(n))).size(13.0).color(theme::RED).strong()); }
                     Err(e) => { ui.label(RichText::new(e).size(13.0).color(theme::AMBER)); }
                 }
             }
-            ui.add_space(14.0);
-            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, theme::CARD_BORDER));
             ui.add_space(12.0);
-
-            // Opciones
-            if !self.gen_phrase_mode {
-                let mut len = self.gen_pw.len as u32;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Longitud").size(13.5).color(theme::TEXT));
-                    ui.add_space(8.0);
-                    if ui.add(egui::Slider::new(&mut len, 8..=64)).changed() {
-                        self.gen_pw.len = len as usize;
-                        changed = true;
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 18.0;
-                    for (flag, label) in [
-                        (&mut self.gen_pw.upper, "Mayúsculas (A-Z)"),
-                        (&mut self.gen_pw.lower, "Minúsculas (a-z)"),
-                        (&mut self.gen_pw.digits, "Números (0-9)"),
-                        (&mut self.gen_pw.symbols, "Símbolos (!@#…)"),
-                    ] {
-                        if ui.checkbox(flag, RichText::new(label).size(13.0)).changed() {
-                            changed = true;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                if ui.checkbox(&mut self.gen_pw.avoid_similar, RichText::new("Evitar caracteres parecidos (l, 1, I, O, 0, |)").size(13.0)).changed() {
-                    changed = true;
-                }
-                if !(self.gen_pw.upper || self.gen_pw.lower || self.gen_pw.digits || self.gen_pw.symbols) {
-                    self.gen_pw.lower = true;
-                    changed = true;
-                }
-            } else {
-                let mut n = self.gen_ph.words as u32;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Número de palabras").size(13.5).color(theme::TEXT));
-                    ui.add_space(8.0);
-                    if ui.add(egui::Slider::new(&mut n, 3..=12)).changed() {
-                        self.gen_ph.words = n as usize;
-                        changed = true;
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 18.0;
-                    ui.label(RichText::new("Separador").size(13.0).color(theme::MUTED));
-                    for (c, label) in [('-', "Guion  -"), ('.', "Punto  ."), ('_', "Guion bajo  _"), (' ', "Espacio")] {
-                        if ui.radio(self.gen_ph.sep == c, RichText::new(label).size(13.0)).clicked() && self.gen_ph.sep != c {
-                            self.gen_ph.sep = c;
-                            changed = true;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 18.0;
-                    if ui.checkbox(&mut self.gen_ph.capitalize, RichText::new("Primera letra en mayúscula").size(13.0)).changed() {
-                        changed = true;
-                    }
-                    if ui.checkbox(&mut self.gen_ph.add_digit, RichText::new("Añadir un número al final").size(13.0)).changed() {
-                        changed = true;
-                    }
-                });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Palabras de la lista larga de la EFF (7776 palabras, código abierto, CC BY 3.0). Cada palabra suma unos 12,9 bits.")
-                            .size(12.0)
-                            .color(theme::MUTED),
-                    )
-                    .wrap(),
-                );
-            }
-            ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Se usa el generador aleatorio seguro del sistema. Lo generado no se guarda ni se anota en ningún registro.")
-                        .size(12.0)
-                        .color(theme::MUTED),
-                )
-                .wrap(),
-            );
+            helper_text(ui, "Usa el generador aleatorio seguro del sistema. Lo generado no se guarda ni se anota.");
         });
 
         if do_new || changed {
@@ -4086,6 +4183,409 @@ impl ValkorguardApp {
         }
     }
 
+    fn vault_lock(&mut self, why: &str) {
+        use zeroize::Zeroize;
+        if self.vault.is_some() {
+            self.vault = None;
+            self.vault_msg = Some((why.to_string(), true));
+        }
+        self.vault_master.zeroize();
+        self.vault_master2.zeroize();
+        if let Some(e) = self.vault_edit.as_mut() {
+            e.password.zeroize();
+        }
+        self.vault_edit = None;
+        self.vault_sel = None;
+        self.vault_reveal = false;
+        self.vault_confirm_delete = false;
+        if let Ok(mut g) = self.vault_hibp.lock() {
+            *g = None;
+        }
+    }
+
+    fn ui_vault(&mut self, ui: &mut Ui) {
+        use std::sync::atomic::Ordering as AO;
+        use zeroize::Zeroize;
+        self.ui_page_title(
+            ui,
+            "Bodega de claves",
+            "Guarda tus contraseñas cifradas en tu PC, en formato KeePass (KDBX4). Se bloquea sola al minimizar o tras 5 minutos sin actividad.",
+        );
+        // Resultado de abrir/crear en segundo plano (Argon2 tarda un poco).
+        let done = self.vault_result.lock().ok().and_then(|mut g| g.take());
+        if let Some(r) = done {
+            match r {
+                Ok((v, m)) => {
+                    if let Some(v) = v {
+                        self.vault = Some(v);
+                    }
+                    self.vault_last_active = Instant::now();
+                    self.vault_msg = if m.is_empty() { None } else { Some((m, true)) };
+                }
+                Err(e) => self.vault_msg = Some((e, false)),
+            }
+            self.vault_master.zeroize();
+            self.vault_master2.zeroize();
+        }
+        let busy = self.vault_busy.load(AO::SeqCst);
+
+        if self.vault.is_none() {
+            let exists = crate::vault::exists();
+            let mut submit = false;
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(if exists { "Bodega bloqueada" } else { "Crear tu bodega de claves" }).size(16.0).color(theme::TEXT).strong());
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if exists {
+                        "Escribe la contraseña maestra para abrirla."
+                    } else {
+                        "Elige una contraseña maestra. Es la única llave de la bodega."
+                    })
+                    .size(13.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(12.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.vault_master)
+                        .password(true)
+                        .desired_width(360.0)
+                        .hint_text("Contraseña maestra"),
+                );
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                if !exists {
+                    ui.add_space(8.0);
+                    let r2 = ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_master2)
+                            .password(true)
+                            .desired_width(360.0)
+                            .hint_text("Repite la contraseña maestra"),
+                    );
+                    if r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                }
+                ui.add_space(12.0);
+                if action_btn(ui, ico::LOCK_KEY_OPEN, if busy { "Abriendo…" } else if exists { "Abrir bodega" } else { "Crear bodega" }, true, !busy && !self.vault_master.is_empty(), Some(180.0)) {
+                    submit = true;
+                }
+                if let Some((m, ok)) = &self.vault_msg {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(m).size(13.0).color(if *ok { theme::GREEN } else { theme::AMBER }));
+                }
+                ui.add_space(14.0);
+                ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, theme::CARD_BORDER));
+                ui.add_space(10.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Importante: si olvidas la contraseña maestra, nadie puede recuperar las claves guardadas, ni siquiera Valkorguard. Guárdala en un lugar seguro y haz copias de seguridad del archivo de la bodega.")
+                            .size(12.5)
+                            .color(theme::AMBER),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Archivo: {}", crate::vault::vault_path().display())).size(11.5).color(theme::DIM));
+            });
+            if submit && !busy && !self.vault_master.is_empty() {
+                if !exists && self.vault_master != self.vault_master2 {
+                    self.vault_msg = Some(("Las dos contraseñas no coinciden.".into(), false));
+                    return;
+                }
+                let master = zeroize::Zeroizing::new(self.vault_master.clone());
+                self.vault_busy.store(true, AO::SeqCst);
+                let (b, slot, ctx) = (self.vault_busy.clone(), self.vault_result.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let r = if exists { crate::vault::Vault::open(&master) } else { crate::vault::Vault::create(&master) };
+                    let r = r.map(|v| (Some(v), String::new()));
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(r);
+                    }
+                    b.store(false, AO::SeqCst);
+                    ctx.request_repaint();
+                });
+            }
+            return;
+        }
+
+        // ---------------- Bodega abierta ----------------
+        self.vault_last_active_check(ui);
+        let entries = self.vault.as_ref().map(|v| v.entries()).unwrap_or_default();
+        let q = self.vault_search.trim().to_lowercase();
+        let filtered: Vec<crate::vault::EntryView> = entries
+            .iter()
+            .filter(|e| q.is_empty() || e.title.to_lowercase().contains(&q) || e.username.to_lowercase().contains(&q) || e.url.to_lowercase().contains(&q))
+            .cloned()
+            .collect();
+
+        let (mut lock_now, mut add_new, mut do_export) = (false, false, false);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.vault_search)
+                    .desired_width(280.0)
+                    .hint_text("Buscar por título, usuario o URL"),
+            );
+            ui.add_space(6.0);
+            if action_btn(ui, ico::PLUS, "Nueva entrada", true, true, Some(160.0)) {
+                add_new = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action_btn(ui, ico::LOCK_KEY, "Bloquear", false, true, Some(130.0)) {
+                    lock_now = true;
+                }
+                ui.add_space(6.0);
+                if action_btn(ui, ico::DOWNLOAD_SIMPLE, "Copia de seguridad", false, true, Some(190.0)) {
+                    do_export = true;
+                }
+            });
+        });
+        ui.add_space(10.0);
+        if let Some((m, ok)) = self.vault_msg.clone() {
+            ui.label(RichText::new(m).size(13.0).color(if ok { theme::GREEN } else { theme::AMBER }));
+            ui.add_space(8.0);
+        }
+        if let Some((_, at)) = &self.vault_clip {
+            let left = 30u64.saturating_sub(at.elapsed().as_secs());
+            ui.label(RichText::new(format!("Copiado. El portapapeles se borrará en {left} s.")).size(12.5).color(theme::MUTED));
+            ui.add_space(8.0);
+        }
+
+        let mut select: Option<String> = None;
+        ui.horizontal_top(|ui| {
+            // Lista
+            let list_w = 270.0;
+            ui.allocate_ui_with_layout(Vec2::new(list_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                theme::card().show(ui, |ui| {
+                    ui.set_min_width(list_w - 34.0);
+                    ui.set_max_width(list_w - 34.0);
+                    ui.label(RichText::new(format!("{} entradas", filtered.len())).size(12.0).color(theme::DIM));
+                    ui.add_space(6.0);
+                    if filtered.is_empty() {
+                        ui.label(RichText::new(if entries.is_empty() { "La bodega está vacía." } else { "Sin resultados." }).size(13.0).color(theme::MUTED));
+                    }
+                    for e in &filtered {
+                        let sel = self.vault_sel.as_deref() == Some(e.id.as_str());
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
+                        if sel || resp.hovered() {
+                            ui.painter().rect_filled(r, CornerRadius::same(6), theme::BTN);
+                        }
+                        if sel {
+                            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), CornerRadius::same(2), theme::ACCENT);
+                        }
+                        let title = if e.title.is_empty() { "(sin título)" } else { &e.title };
+                        ui.painter().text(pos2(r.left() + 12.0, r.top() + 13.0), egui::Align2::LEFT_CENTER, title, FontId::proportional(13.5), theme::TEXT);
+                        ui.painter().text(pos2(r.left() + 12.0, r.top() + 31.0), egui::Align2::LEFT_CENTER, &e.username, FontId::proportional(11.5), theme::MUTED);
+                        if resp.clicked() {
+                            select = Some(e.id.clone());
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            // Detalle / edición
+            ui.vertical(|ui| {
+                self.ui_vault_detail(ui);
+            });
+        });
+
+        if let Some(id) = select {
+            self.vault_sel = Some(id.clone());
+            self.vault_reveal = false;
+            self.vault_confirm_delete = false;
+            if let Some(v) = &self.vault {
+                if let Some((t, u, p, url, n)) = v.get(&id) {
+                    self.vault_edit = Some(VaultEdit { id: Some(id), title: t, user: u, password: p.to_string(), url, notes: n, show: false });
+                }
+            }
+        }
+        if add_new {
+            self.vault_sel = None;
+            self.vault_edit = Some(VaultEdit { show: true, ..Default::default() });
+            self.vault_confirm_delete = false;
+        }
+        if lock_now {
+            self.vault_lock("Bodega bloqueada.");
+        }
+        if do_export {
+            if let Some(dest) = rfd::FileDialog::new().set_file_name("Bodega-Valkorguard.kdbx").add_filter("KeePass", &["kdbx"]).save_file() {
+                let r = self.vault.as_ref().map(|v| v.export(&dest));
+                self.vault_msg = Some(match r {
+                    Some(Ok(())) => ("Copia de seguridad guardada. Se puede abrir con KeePassXC.".into(), true),
+                    Some(Err(e)) => (e, false),
+                    None => ("La bodega está bloqueada.".into(), false),
+                });
+            }
+        }
+    }
+
+    fn vault_last_active_check(&mut self, ui: &Ui) {
+        let active = ui.input(|i| !i.events.is_empty());
+        if active {
+            self.vault_last_active = Instant::now();
+        }
+    }
+
+    fn ui_vault_detail(&mut self, ui: &mut Ui) {
+        use std::sync::atomic::Ordering as AO;
+        let Some(mut ed) = self.vault_edit.clone() else {
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Elige una entrada de la lista o crea una nueva.").size(13.5).color(theme::MUTED));
+            });
+            return;
+        };
+        let (mut save, mut cancel, mut delete, mut gen, mut copy_pw, mut copy_user, mut check) = (false, false, false, false, false, false, false);
+        theme::card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(if ed.id.is_some() { "Editar entrada" } else { "Nueva entrada" }).size(16.0).color(theme::TEXT).strong());
+            ui.add_space(10.0);
+            let fw = ui.available_width();
+            egui::Grid::new("vault_form").num_columns(2).spacing(Vec2::new(12.0, 10.0)).show(ui, |ui| {
+                ui.label(RichText::new("Título").size(13.0).color(theme::MUTED));
+                ui.add(egui::TextEdit::singleline(&mut ed.title).desired_width(fw - 120.0));
+                ui.end_row();
+                ui.label(RichText::new("Usuario").size(13.0).color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut ed.user).desired_width(fw - 230.0));
+                    if text_btn(ui, "Copiar", theme::ACCENT) {
+                        copy_user = true;
+                    }
+                });
+                ui.end_row();
+                ui.label(RichText::new("Contraseña").size(13.0).color(theme::MUTED));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut ed.password).password(!ed.show).desired_width(fw - 230.0));
+                    if text_btn(ui, if ed.show { "Ocultar" } else { "Mostrar" }, theme::MUTED) {
+                        ed.show = !ed.show;
+                    }
+                });
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    if text_btn(ui, "Copiar contraseña", theme::ACCENT) {
+                        copy_pw = true;
+                    }
+                    if text_btn(ui, "Generar", theme::ACCENT) {
+                        gen = true;
+                    }
+                    if text_btn(ui, "Comprobar si está filtrada", theme::ACCENT) {
+                        check = true;
+                    }
+                });
+                ui.end_row();
+                ui.label(RichText::new("URL").size(13.0).color(theme::MUTED));
+                ui.add(egui::TextEdit::singleline(&mut ed.url).desired_width(fw - 120.0));
+                ui.end_row();
+                ui.label(RichText::new("Notas").size(13.0).color(theme::MUTED));
+                ui.add(egui::TextEdit::multiline(&mut ed.notes).desired_width(fw - 120.0).desired_rows(3));
+                ui.end_row();
+            });
+            let hb = self.vault_hibp_busy.load(AO::SeqCst);
+            if hb {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.label(RichText::new("Consultando filtraciones…").size(12.5).color(theme::MUTED));
+                });
+            } else if let Some((id, r)) = self.vault_hibp.lock().ok().and_then(|g| g.clone()) {
+                if ed.id.as_deref().unwrap_or("nueva") == id || (ed.id.is_none() && id == "nueva") {
+                    match r {
+                        Ok(0) => { ui.label(RichText::new("No aparece en filtraciones conocidas.").size(13.0).color(theme::GREEN)); }
+                        Ok(n) => { ui.label(RichText::new(format!("Apareció {} veces en filtraciones. Cámbiala.", format_number(n))).size(13.0).color(theme::RED)); }
+                        Err(e) => { ui.label(RichText::new(e).size(12.5).color(theme::AMBER)); }
+                    }
+                }
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if action_btn(ui, ico::FLOPPY_DISK, "Guardar", true, !ed.title.trim().is_empty(), Some(130.0)) {
+                    save = true;
+                }
+                if action_btn(ui, "", "Cancelar", false, true, Some(120.0)) {
+                    cancel = true;
+                }
+                if ed.id.is_some() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.vault_confirm_delete {
+                            if text_btn(ui, "Sí, eliminar", theme::RED) {
+                                delete = true;
+                            }
+                            if text_btn(ui, "No", theme::MUTED) {
+                                self.vault_confirm_delete = false;
+                            }
+                        } else if text_btn(ui, "Eliminar", theme::RED) {
+                            self.vault_confirm_delete = true;
+                        }
+                    });
+                }
+            });
+        });
+        if gen {
+            if let Ok(p) = crate::pwgen::password(&self.gen_pw) {
+                ed.password = p;
+                ed.show = true;
+            }
+        }
+        if copy_pw && !ed.password.is_empty() {
+            ui.ctx().copy_text(ed.password.clone());
+            self.vault_clip = Some((ed.password.clone(), Instant::now()));
+        }
+        if copy_user && !ed.user.is_empty() {
+            ui.ctx().copy_text(ed.user.clone());
+        }
+        if check && !ed.password.is_empty() && !self.vault_hibp_busy.load(AO::SeqCst) {
+            let pw = ed.password.clone();
+            let id = ed.id.clone().unwrap_or_else(|| "nueva".into());
+            self.vault_hibp_busy.store(true, AO::SeqCst);
+            let (b, slot, ctx) = (self.vault_hibp_busy.clone(), self.vault_hibp.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let r = crate::pwned::password_count(&pw);
+                drop(pw);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some((id, r));
+                }
+                b.store(false, AO::SeqCst);
+                ctx.request_repaint();
+            });
+        }
+        if save {
+            let r = self.vault.as_mut().map(|v| v.upsert(ed.id.as_deref(), ed.title.trim(), &ed.user, &ed.password, &ed.url, &ed.notes));
+            match r {
+                Some(Ok(id)) => {
+                    ed.id = Some(id.clone());
+                    self.vault_sel = Some(id);
+                    self.vault_msg = Some(("Entrada guardada.".into(), true));
+                }
+                Some(Err(e)) => self.vault_msg = Some((e, false)),
+                None => {}
+            }
+        }
+        if delete {
+            if let Some(id) = ed.id.clone() {
+                let r = self.vault.as_mut().map(|v| v.delete(&id));
+                self.vault_confirm_delete = false;
+                match r {
+                    Some(Ok(())) => {
+                        self.vault_msg = Some(("Entrada eliminada.".into(), true));
+                        self.vault_edit = None;
+                        self.vault_sel = None;
+                        return;
+                    }
+                    Some(Err(e)) => self.vault_msg = Some((e, false)),
+                    None => {}
+                }
+            }
+        }
+        if cancel {
+            use zeroize::Zeroize;
+            ed.password.zeroize();
+            self.vault_edit = None;
+            return;
+        }
+        self.vault_edit = Some(ed);
+    }
+
     fn ui_game(&mut self, ui: &mut Ui) {
         self.ui_page_title(
             ui,
@@ -4211,8 +4711,8 @@ impl ValkorguardApp {
         ui.label(RichText::new(title).size(26.0).color(theme::TEXT).strong());
         ui.add_space(10.0);
         let mut go = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
             for (tab, label, badge) in items {
                 let text = match badge {
                     Some(n) => format!("{label} · {n}"),
@@ -4314,37 +4814,45 @@ impl ValkorguardApp {
         if busy && !off && !threats_open {
             title = "Analizando…";
         }
-        ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(120.0), Sense::hover());
+        // Angosto: el gato va encima del texto; ancho: al lado.
+        let narrow_hero = ui.available_width() < 620.0;
+        let hero_body = |ui: &mut Ui| {
+                    let logo_px = if narrow_hero { 96.0 } else { 120.0 };
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(logo_px), Sense::hover());
                     let c = rect.center();
                     if busy {
                         let snap = self.scan_snapshot();
                         let frac = snap.as_ref().and_then(|s| s.fraction());
-                        ui.painter().circle_stroke(c, 52.0, Stroke::new(2.0, theme::CARD_BORDER));
+                        ui.painter().circle_stroke(c, logo_px * 0.433, Stroke::new(2.0, theme::CARD_BORDER));
                         match frac {
                             Some(f) => {
                                 let start = -std::f32::consts::FRAC_PI_2;
-                                paint_arc(ui.painter(), c, 52.0, start, start + std::f32::consts::TAU * f.clamp(0.02, 1.0), Stroke::new(2.5, theme::ACCENT));
+                                paint_arc(ui.painter(), c, logo_px * 0.433, start, start + std::f32::consts::TAU * f.clamp(0.02, 1.0), Stroke::new(2.5, theme::ACCENT));
                             }
                             None => {
                                 let t = self.started_at.map(|s| s.elapsed().as_secs_f32()).unwrap_or(0.0);
                                 let start = -std::f32::consts::FRAC_PI_2 + t * 1.5;
-                                paint_arc(ui.painter(), c, 52.0, start, start + std::f32::consts::TAU * 0.28, Stroke::new(2.5, theme::ACCENT));
+                                paint_arc(ui.painter(), c, logo_px * 0.433, start, start + std::f32::consts::TAU * 0.28, Stroke::new(2.5, theme::ACCENT));
                             }
                         }
                     }
                     if let Some(tex) = &self.current_logo() {
                         ui.painter().image(
                             tex.id(),
-                            Rect::from_center_size(c, Vec2::splat(84.0)),
+                            Rect::from_center_size(c, Vec2::splat(logo_px * 0.7)),
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(if narrow_hero { 6.0 } else { 16.0 });
                     ui.vertical(|ui| {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(title).size(30.0).color(theme::TEXT).strong());
+                        ui.add_space(if narrow_hero { 0.0 } else { 8.0 });
+                        // El título nunca se parte a mitad de palabra: se achica un poco si no cabe.
+                        let mut tsize = 30.0;
+                        while tsize > 20.0 && ui.painter().layout_no_wrap(title.to_string(), FontId::proportional(tsize), theme::TEXT).size().x > ui.available_width() {
+                            tsize -= 1.0;
+                        }
+                        ui.label(RichText::new(title).size(tsize).color(theme::TEXT).strong());
                         ui.add_space(4.0);
                         let sub = if off {
                             let st = crate::settings::load();
@@ -4401,9 +4909,13 @@ impl ValkorguardApp {
                             ui.label(RichText::new("Análisis cancelado · tu PC no se revisó por completo.").size(12.5).color(theme::AMBER));
                         }
                         ui.add_space(16.0);
-                        let bw = ((ui.available_width() - 8.0) / 2.0).clamp(110.0, 200.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
+                        let avail_btn = ui.available_width();
+                        let bw = ((avail_btn - 8.0) / 2.0).clamp(150.0, 200.0);
+                        let two_buttons = !(off || (ransom && !busy) || (beh && !busy) || partial || (threats_open && !busy) || busy);
+                        let stack_btn = two_buttons && avail_btn < bw * 2.0 + 8.0;
+                        let bw = if stack_btn { avail_btn.min(240.0) } else { bw };
+                        let btn_body = |ui: &mut Ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(8.0);
                             if off {
                                 if action_btn(ui, ico::POWER, "Activar protección", true, true, Some(bw)) { toggle = true; }
                             } else if ransom && !busy {
@@ -4420,14 +4932,24 @@ impl ValkorguardApp {
                                 if action_btn(ui, ico::LIGHTNING, "Análisis rápido", true, true, Some(bw)) { quick = true; }
                                 if action_btn(ui, ico::MAGNIFYING_GLASS, "Análisis profundo", false, true, Some(bw)) { deep = true; }
                             }
-                        });
+                        };
+                        if stack_btn {
+                            ui.vertical(btn_body);
+                        } else {
+                            ui.horizontal(btn_body);
+                        }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 16.0;
                             if link_btn(ui, "Ver último informe") { report = true; }
                         });
                     });
-                });
+        };
+        if narrow_hero {
+            ui.vertical(hero_body);
+        } else {
+            ui.horizontal_top(hero_body);
+        }
         if review { self.tab = Tab::Threats; }
         if review_ransom { self.tab = Tab::Ransomware; }
         if review_beh { self.tab = Tab::Behavior; }
@@ -4468,15 +4990,23 @@ impl ValkorguardApp {
         let gap = 12.0;
         let card_h = 92.0;
         let total_w = ui.available_width();
-        let w = ((total_w - gap * 3.0) / 4.0).floor().max(120.0);
+        // Cuadrícula de 4, 2 o 1 columnas según el ancho disponible.
+        let cols: usize = if total_w >= 600.0 { 4 } else if total_w >= 380.0 { 2 } else { 1 };
+        let rows = (4 + cols - 1) / cols;
+        let w = ((total_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let grid_h = card_h * rows as f32 + gap * (rows as f32 - 1.0);
         let mut flips: Vec<(u8, bool)> = Vec::new();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(total_w, card_h), Sense::hover());
+        let (row, _) = ui.allocate_exact_size(Vec2::new(total_w, grid_h), Sense::hover());
         ui.add_space(0.0);
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(row));
         let ui_outer = ui;
         let ui = &mut cui;
         for (i, (id, icon, name, on)) in layers.into_iter().enumerate() {
-            let rect = Rect::from_min_size(pos2(row.left() + i as f32 * (w + gap), row.top()), Vec2::new(w, card_h));
+            let (gc, gr) = (i % cols, i / cols);
+            let rect = Rect::from_min_size(
+                pos2(row.left() + gc as f32 * (w + gap), row.top() + gr as f32 * (card_h + gap)),
+                Vec2::new(w, card_h),
+            );
             let pending = id == 1 && cfa_busy;
             ui.painter().rect(rect, CornerRadius::same(8), theme::CARD, Stroke::new(1.0, theme::CARD_BORDER), egui::StrokeKind::Inside);
             ui.painter().text(
@@ -4626,11 +5156,23 @@ impl ValkorguardApp {
             let n = items.len() as f32;
             let pad = 16.0;
             let sepw = 1.0 + pad * 2.0;
-            let w = ((ui.available_width() - sepw * (n - 1.0)) / n).floor().max(72.0);
-            ui.horizontal(|ui| {
+            let avail_stats = ui.available_width();
+            let per_row: usize = if avail_stats >= 620.0 { 4 } else { 2 };
+            let n = per_row as f32;
+            let w = ((avail_stats - sepw * (n - 1.0)) / n).floor().max(72.0);
+            let chunks: Vec<usize> = (0..items.len()).step_by(per_row).collect();
+            for (ci, start) in chunks.iter().enumerate() {
+              if ci > 0 {
+                ui.add_space(12.0);
+                let r = ui.available_rect_before_wrap();
+                ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme::CARD_BORDER));
+                ui.add_space(12.0);
+              }
+              ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for (i, (label, value, _cap, col)) in items.iter().enumerate() {
-                    if i > 0 {
+                for (j, (label, value, _cap, col)) in items[*start..(*start + per_row).min(items.len())].iter().enumerate() {
+                    let i = *start + j;
+                    if j > 0 {
                         ui.add_space(pad);
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 58.0), Sense::hover());
                         ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, theme::CARD_BORDER));
@@ -4646,7 +5188,8 @@ impl ValkorguardApp {
                         ui.add(egui::Label::new(RichText::new(cap).size(11.5).color(theme::DIM)).truncate());
                     });
                 }
-            });
+              });
+            }
         });
     }
 
@@ -7973,6 +8516,11 @@ fn nav_mini(ui: &mut Ui, icon: &str, label: &str, active: bool, width: f32) -> b
 }
 
 fn nav_item_h(ui: &mut Ui, icon: &str, label: &str, active: bool, badge: Option<usize>, dot: Option<Color32>, height: f32, spin: bool) -> bool {
+    nav_item_c(ui, icon, label, active, badge, dot, height, spin, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nav_item_c(ui: &mut Ui, icon: &str, label: &str, active: bool, badge: Option<usize>, dot: Option<Color32>, height: f32, spin: bool, compact: bool) -> bool {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let hovered = resp.hovered();
@@ -7992,20 +8540,25 @@ fn nav_item_h(ui: &mut Ui, icon: &str, label: &str, active: bool, badge: Option<
     }
     let text_col = if active || hovered { theme::TEXT } else { theme::MUTED };
     let icon_col = if active { theme::ACCENT_HOVER } else if hovered { theme::TEXT } else { theme::MUTED };
+    let icon_x = if compact { rect.center().x } else { rect.left() + 24.0 };
     painter.text(
-        pos2(rect.left() + 24.0, rect.center().y),
+        pos2(icon_x, rect.center().y),
         egui::Align2::CENTER_CENTER,
         icon,
         FontId::proportional(17.0),
         icon_col,
     );
-    painter.text(
-        pos2(rect.left() + 44.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.0),
-        text_col,
-    );
+    if !compact {
+        painter.text(
+            pos2(rect.left() + 44.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(14.0),
+            text_col,
+        );
+    } else {
+        resp.clone().on_hover_text(label);
+    }
     if spin {
         let t = ui.input(|i| i.time) as f32;
         let c = pos2(rect.right() - 18.0, rect.center().y);
@@ -8863,4 +9416,80 @@ fn big_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     let x = egui::lerp((rect.left() + 16.0)..=(rect.right() - 16.0), t);
     ui.painter().circle_filled(Pos2::new(x, rect.center().y), 11.0, if *on { theme::ACCENT_INK } else { theme::MUTED });
     resp
+}
+
+const FIELD_H: f32 = 36.0;
+
+fn section_title(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(17.0).color(theme::TEXT).strong());
+    ui.add_space(10.0);
+}
+
+fn card_heading(ui: &mut Ui, icon: &str, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(icon).size(16.0).color(theme::ACCENT_HOVER));
+        ui.label(RichText::new(text).size(15.0).color(theme::TEXT).strong());
+    });
+}
+
+fn helper_text(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme::MUTED)).wrap());
+}
+
+/// Botón de formulario de 36 px de alto (misma altura que los campos de texto).
+fn form_btn(ui: &mut Ui, icon: &str, text: &str, primary: bool, enabled: bool, width: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, FIELD_H), Sense::click());
+    let hovered = resp.hovered() && enabled;
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if !enabled {
+        theme::BTN_DISABLED
+    } else if primary {
+        if hovered { theme::ACCENT_HOVER } else { theme::ACCENT }
+    } else if hovered {
+        theme::BTN_HOVER
+    } else {
+        theme::BTN
+    };
+    let stroke = if primary || !enabled { Stroke::NONE } else { Stroke::new(1.0, if hovered { theme::ACCENT } else { theme::BTN_BORDER }) };
+    let fg = if !enabled { theme::TEXT_DISABLED } else if primary { theme::ACCENT_INK } else { theme::TEXT };
+    ui.painter().rect(rect, CornerRadius::same(6), fill, stroke, egui::StrokeKind::Inside);
+    let label = if icon.is_empty() { text.to_string() } else { format!("{icon}  {text}") };
+    let g = ui.painter().layout_no_wrap(label, FontId::proportional(13.5), fg);
+    ui.painter().galley(rect.center() - g.size() * 0.5, g, fg);
+    enabled && resp.clicked()
+}
+
+/// Botón cuadrado solo con icono (36 px).
+fn icon_btn(ui: &mut Ui, icon: &str, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect, CornerRadius::same(6), theme::BTN_HOVER);
+    }
+    let col = if resp.hovered() { theme::TEXT } else { theme::MUTED };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(17.0), col);
+    resp.on_hover_text(tip).clicked()
+}
+
+/// Fila «etiqueta — deslizador a lo ancho — valor a la derecha».
+fn slider_row(ui: &mut Ui, label: &str, value: &mut u32, range: std::ops::RangeInclusive<u32>, changed: &mut bool, fmt: impl Fn(u32) -> String) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let lw = 120.0_f32.min(ui.available_width() * 0.3);
+        ui.allocate_ui_with_layout(Vec2::new(lw, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.label(RichText::new(label).size(13.0).color(theme::TEXT));
+        });
+        let vw = 36.0;
+        let sw = (ui.available_width() - vw - 24.0).max(80.0);
+        ui.spacing_mut().slider_width = sw;
+        if ui.add(egui::Slider::new(value, range).show_value(false)).changed() {
+            *changed = true;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(fmt(*value)).size(13.5).color(theme::TEXT).strong());
+        });
+    });
 }
