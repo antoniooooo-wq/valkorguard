@@ -528,12 +528,33 @@ pub fn snapshot() -> Vec<Conn> {
     let mut v: Vec<Conn> = Vec::new();
     let lists = load_lists();
     let mut paths = Vec::new();
+    #[allow(unused_mut)]
+    let mut procs: Option<Vec<(u32, u32, String)>> = None;
     for c in &mut v {
         if !c.path.is_empty() {
             paths.push(c.path.clone());
         }
         if c.process.is_empty() {
-            c.process = format!("PID {}", c.pid);
+            c.process = if c.pid == 0 {
+                "Sistema".to_string()
+            } else {
+                // Procesos protegidos: se lee el nombre de la lista de procesos (no necesita permisos).
+                #[cfg(windows)]
+                {
+                    if procs.is_none() {
+                        procs = Some(crate::behavior::snapshot());
+                    }
+                    procs
+                        .as_ref()
+                        .and_then(|l| l.iter().find(|x| x.0 == c.pid).map(|x| x.2.clone()))
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "Proceso del sistema".to_string())
+                }
+                #[cfg(not(windows))]
+                {
+                    "Proceso del sistema".to_string()
+                }
+            };
         }
         let Some(ip) = c.remote_ip else { continue };
         if is_private(ip) {

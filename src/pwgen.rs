@@ -305,3 +305,13 @@ mod tests {
         assert_eq!(ph.split('-').count(), 6);
     }
 }
+
+/// Frase de recuperación: `n` palabras de la lista de la EFF, separadas por espacios.
+pub fn recovery_phrase(n: usize) -> Result<String, String> {
+    let w = words();
+    let mut out: Vec<&str> = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(w[uniform(w.len() as u64)? as usize]);
+    }
+    Ok(out.join(" "))
+}
