@@ -28,13 +28,13 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Valkorguard"
-      VALUE "FileDescription", "Valkorguard 1.2.8 beta"
-      VALUE "FileVersion", "1.2.8.0"
+      VALUE "FileDescription", "Valkorguard 1.2.9 beta"
+      VALUE "FileVersion", "1.2.9.0"
       VALUE "InternalName", "Valkorguard"
       VALUE "OriginalFilename", "Valkorguard.exe"
-      VALUE "ProductName", "Valkorguard 1.2.8 beta"
-      VALUE "ProductVersion", "1.2.8.0"
-      VALUE "Comments", "Valkorguard 1.2.8 beta"
+      VALUE "ProductName", "Valkorguard 1.2.9 beta"
+      VALUE "ProductVersion", "1.2.9.0"
+      VALUE "Comments", "Valkorguard 1.2.9 beta"
     END
   END
   BLOCK "VarFileInfo"

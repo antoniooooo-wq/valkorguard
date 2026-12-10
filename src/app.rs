@@ -2974,6 +2974,7 @@ impl eframe::App for ValkorguardApp {
                                 (Tab::Connections, "Conexiones", None),
                                 (Tab::Passwords, "Contraseñas filtradas", None),
                                 (Tab::Devices, "Cámara y micrófono", None),
+                                (Tab::Vault, "Bodega de claves", None),
                             ],
                         );
                         self.grouped = true;

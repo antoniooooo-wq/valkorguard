@@ -9,6 +9,18 @@ pub struct Entry {
 /// Historial de versiones, la más reciente primero.
 pub const ENTRIES: &[Entry] = &[
     Entry {
+        version: "v1.2.9 beta",
+        date: "10 dic 2026",
+        items: &[
+            "Nueva pestaña «Bodega de claves» en Privacidad: guarda tus contraseñas cifradas en tu PC en formato KeePass (KDBX4, con Argon2, AES-256 y ChaCha20)",
+            "Una contraseña maestra abre la bodega; si se olvida no se puede recuperar",
+            "Entradas con título, usuario, contraseña, sitio web y notas; búsqueda, edición y borrado con confirmación",
+            "Se bloquea sola al minimizar la ventana o tras 5 minutos sin actividad, y lo copiado se borra del portapapeles a los 30 s",
+            "Usa el generador de contraseñas y la comprobación de filtraciones de Have I Been Pwned dentro de cada entrada",
+            "Exportar una copia .kdbx que se abre con KeePassXC; las claves nunca se escriben en los registros",
+        ],
+    },
+    Entry {
         version: "v1.2.8 beta",
         date: "9 dic 2026",
         items: &[
