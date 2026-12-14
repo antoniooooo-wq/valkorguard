@@ -9,6 +9,19 @@ pub struct Entry {
 /// Historial de versiones, la más reciente primero.
 pub const ENTRIES: &[Entry] = &[
     Entry {
+        version: "v1.2.10 beta",
+        date: "14 dic 2026",
+        items: &[
+            "Cámara y micrófono: el bloqueo ahora usa la directiva de Windows «Permitir que las apps accedan…», que sí frena a la app Cámara y a las apps de escritorio; antes solo se cambiaba un valor que Windows ignoraba en varias apps",
+            "El estado se lee de nuevo desde Windows después de bloquear o desbloquear, y avisa si el permiso de administrador no se aceptó",
+            "El aviso de uso corre en segundo plano (también con la ventana oculta) y, con el bloqueo activo, te avisa cuando se abre una app que suele usar la cámara o el micrófono",
+            "Historial de uso reorganizado: una fila por app con su última vez y cuántas veces hoy, solo los últimos 7 días, 6 filas con «Ver todo» y botón «Borrar historial»",
+            "Comportamiento: las alertas repetidas (mismo proceso, regla y ruta) se agrupan en una fila con contador y última vez; se conservan 7 días y hasta 200, se muestran 6 con «Ver todo» y hay un botón «Descartar todo»",
+            "Registros acotados: el registro de la app rota al pasar de 1 MB, los informes de análisis con más de 30 días se borran solos y la caché de firmas de Conexiones tiene tope",
+            "Bodega de claves: nueva vista de Ajustes (contraseña maestra, frase de recuperación y borrar la bodega con confirmación) y tarjetas más ordenadas al entrar",
+        ],
+    },
+    Entry {
         version: "v1.2.9 beta",
         date: "10 dic 2026",
         items: &[

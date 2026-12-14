@@ -471,6 +471,9 @@ fn queue_signatures(paths: Vec<String>) {
     let mut todo: Vec<String> = Vec::new();
     {
         let mut m = sig_cache().lock().unwrap();
+        if m.len() > 500 {
+            m.clear(); // tope de memoria; se vuelve a consultar lo que haga falta
+        }
         for p in paths {
             let k = p.to_lowercase();
             if !p.is_empty() && p != "Sistema" && !m.contains_key(&k) {

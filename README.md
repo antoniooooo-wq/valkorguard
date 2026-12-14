@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Versión actual: v1.2.9 beta</strong>
+  <strong>Versión actual: v1.2.10 beta</strong>
 </p>
 
 Valkorguard es una aplicación de escritorio para Windows, con interfaz en español. Usa **ClamAV** como motor principal y una segunda revisión con reglas **YARA**. Incluye protección en tiempo real, cuarentena, herramientas de privacidad y una bodega de claves cifrada en el propio equipo.

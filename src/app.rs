@@ -66,6 +66,9 @@ struct BehAlert {
     /// 0 = pendiente, 1 = permitido, 2 = bloqueado, 3 = en cuarentena, 4 = en proceso
     status: u8,
     note: String,
+    /// Veces que se repitió la misma alerta (mismo proceso, regla y ruta) y la última vez que se vio.
+    count: u32,
+    last: String,
 }
 
 type StartupRow = (crate::behavior::AutoEntry, Option<crate::behavior::SigInfo>);
@@ -198,6 +201,7 @@ pub struct ValkorguardApp {
     vault_wipe_text: String,
     vault_pw_new: String,
     vault_pw_new2: String,
+    vault_settings: bool,
     vault_msg: Option<(String, bool)>,
     vault_busy: Arc<std::sync::atomic::AtomicBool>,
     vault_result: Arc<Mutex<Option<Result<(Option<crate::vault::Vault>, String), String>>>>,
@@ -312,6 +316,9 @@ impl ValkorguardApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, standalone: bool, awaiting_splash: bool) -> Self {
         crate::altgr::set_ctx(cc.egui_ctx.clone());
         crate::altgr::install();
+        if !standalone {
+            crate::privacy::start_monitor();
+        }
         theme::apply(&cc.egui_ctx);
         let logo = Some(load_logo(&cc.egui_ctx));
         let info = load_info();
@@ -422,6 +429,7 @@ impl ValkorguardApp {
             vault_wipe_text: String::new(),
             vault_pw_new: String::new(),
             vault_pw_new2: String::new(),
+            vault_settings: false,
             vault_msg: None,
             vault_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             vault_result: Arc::new(Mutex::new(None)),
@@ -2658,19 +2666,8 @@ impl eframe::App for ValkorguardApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // Cámara y micrófono: revisar cada 3 s si alguna app los usa y avisar.
-        {
-            static LAST_PRIV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let last = LAST_PRIV.load(std::sync::atomic::Ordering::Relaxed);
-            if now.saturating_sub(last) >= 3 {
-                LAST_PRIV.store(now, std::sync::atomic::Ordering::Relaxed);
-                for n in crate::privacy::poll() {
-                    tray::toast(&n);
-                }
-            }
-            ctx.request_repaint_after(Duration::from_secs(3));
-        }
+        // Cámara y micrófono: el aviso corre en un hilo propio (privacy::start_monitor); aquí solo se refresca la vista.
+        ctx.request_repaint_after(Duration::from_secs(3));
         // Bodega de claves: bloquear al minimizar o tras 5 minutos sin actividad.
         {
             let min_now = ctx.input(|i| i.viewport().minimized).unwrap_or(false) || !self.window_visible;
@@ -4215,7 +4212,8 @@ impl ValkorguardApp {
         theme::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             for cap in [crate::privacy::Cap::Webcam, crate::privacy::Cap::Microphone] {
-                let blocked = crate::privacy::is_blocked(cap);
+                let st = crate::privacy::state(cap);
+                let blocked = st == crate::privacy::State::Blocked;
                 let icon = if cap == crate::privacy::Cap::Webcam { ico::WEBCAM } else { ico::MICROPHONE };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(icon).size(20.0).color(theme::TEXT));
@@ -4223,8 +4221,12 @@ impl ValkorguardApp {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(RichText::new(cap.label()).size(14.5).color(theme::TEXT).strong());
-                        let (t, col) = if blocked { ("Bloqueada para todas las apps", theme::GREEN) } else { ("Permitida (según la configuración de Windows)", theme::MUTED) };
-                        let t = if cap == crate::privacy::Cap::Microphone && blocked { "Bloqueado para todas las apps" } else { t };
+                        let fem = cap == crate::privacy::Cap::Webcam;
+                        let (t, col) = match st {
+                            crate::privacy::State::Blocked => (if fem { "Bloqueada para todas las apps (confirmado en Windows)" } else { "Bloqueado para todas las apps (confirmado en Windows)" }, theme::GREEN),
+                            crate::privacy::State::Weak => (if fem { "Marcada como bloqueada, pero Windows aún la deja usar. Activa «Bloquear» para aplicarlo." } else { "Marcado como bloqueado, pero Windows aún lo deja usar. Activa «Bloquear» para aplicarlo." }, theme::AMBER),
+                            crate::privacy::State::Free => (if fem { "Permitida (según la configuración de Windows)" } else { "Permitido (según la configuración de Windows)" }, theme::MUTED),
+                        };
                         ui.label(RichText::new(t).size(12.5).color(col));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4257,7 +4259,7 @@ impl ValkorguardApp {
             }
             ui.add(
                 egui::Label::new(
-                    RichText::new("El bloqueo cambia el permiso de Windows (ConsentStore) para este usuario y para el equipo. Al desbloquear se restaura el valor anterior. Windows pide permiso de administrador.")
+                    RichText::new("El bloqueo activa la directiva de Windows «Permitir que las apps accedan a la cámara/micrófono = denegar», que frena también a la app Cámara y a las apps de escritorio. Al desbloquear se restaura el valor anterior. Windows pide permiso de administrador y el estado se vuelve a leer del sistema.")
                         .size(12.0)
                         .color(theme::MUTED),
                 )
@@ -4265,29 +4267,79 @@ impl ValkorguardApp {
             );
         });
         ui.add_space(20.0);
-        ui.label(RichText::new("Historial de uso").size(16.0).color(theme::TEXT).strong());
+        let rows = crate::privacy::grouped(&crate::privacy::history());
+        let exp_id = egui::Id::new("dev_hist_expanded");
+        let mut expanded = ui.data(|d| d.get_temp::<bool>(exp_id)).unwrap_or(false);
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Historial de uso").size(16.0).color(theme::TEXT).strong());
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("últimos {} días", crate::privacy::KEEP_DAYS)).size(12.5).color(theme::DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !rows.is_empty() && ui.add(egui::Button::new(RichText::new("Borrar historial").size(12.5)).small()).clicked() {
+                    clear = true;
+                }
+            });
+        });
         ui.add_space(8.0);
+        const SHOWN: usize = 6;
         theme::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let h = crate::privacy::history();
-            if h.is_empty() {
+            if rows.is_empty() {
                 ui.label(RichText::new("Todavía no se registró ningún uso de la cámara o el micrófono.").size(13.0).color(theme::MUTED));
             }
-            for e in h.iter().take(40) {
+            let take = if expanded { rows.len() } else { SHOWN.min(rows.len()) };
+            for (n, r) in rows.iter().take(take).enumerate() {
+                if n > 0 {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::privacy::fmt_time(e.start)).size(12.5).color(theme::DIM));
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(&e.cap).size(13.0).color(theme::TEXT));
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(&e.app).size(13.0).color(theme::TEXT));
-                    if let Some(end) = e.end {
-                        ui.label(RichText::new(format!("hasta {}", crate::privacy::fmt_time(end))).size(12.0).color(theme::DIM));
-                    } else {
-                        ui.label(RichText::new("en uso").size(12.0).color(theme::AMBER));
-                    }
+                    let icons = match (r.cam, r.mic) {
+                        (true, true) => format!("{} {}", ico::WEBCAM, ico::MICROPHONE),
+                        (true, false) => ico::WEBCAM.to_string(),
+                        _ => ico::MICROPHONE.to_string(),
+                    };
+                    ui.add_sized([46.0, 18.0], egui::Label::new(RichText::new(icons).size(15.0).color(theme::MUTED)));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new(&r.app).size(13.5).color(theme::TEXT).strong());
+                        let what = match (r.cam, r.mic) {
+                            (true, true) => "Cámara y micrófono",
+                            (true, false) => "Cámara",
+                            _ => "Micrófono",
+                        };
+                        ui.label(RichText::new(what).size(12.0).color(theme::DIM));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                ui.label(RichText::new(format!("Último uso: {}", crate::privacy::fmt_time(r.last))).size(12.5).color(theme::TEXT));
+                                let (t, c) = if r.blocked {
+                                    (format!("{} hoy · bloqueado", r.today), theme::GREEN)
+                                } else {
+                                    (if r.today == 1 { "1 vez hoy".to_string() } else { format!("{} veces hoy", r.today) }, theme::DIM)
+                                };
+                                ui.label(RichText::new(if r.today == 0 { "Hoy: sin uso".to_string() } else { t }).size(12.0).color(c));
+                            });
+                        });
+                    });
                 });
             }
+            if rows.len() > SHOWN {
+                ui.add_space(8.0);
+                let label = if expanded { "Ver menos".to_string() } else { format!("Ver todo ({})", rows.len()) };
+                if ui.add(egui::Button::new(RichText::new(label).size(12.5)).small()).clicked() {
+                    expanded = !expanded;
+                }
+            }
         });
+        ui.data_mut(|d| d.insert_temp(exp_id, expanded));
+        if clear {
+            crate::privacy::clear_history();
+        }
         if let Some((cap, block)) = toggle {
             self.dev_busy.store(true, AO::SeqCst);
             if let Ok(mut g) = self.dev_action.lock() {
@@ -4331,6 +4383,7 @@ impl ValkorguardApp {
         self.vault_sel = None;
         self.vault_reveal = false;
         self.vault_confirm_delete = false;
+        self.vault_settings = false;
         if let Ok(mut g) = self.vault_hibp.lock() {
             *g = None;
         }
@@ -4602,6 +4655,31 @@ impl ValkorguardApp {
             .collect();
 
         let (mut lock_now, mut add_new, mut do_export) = (false, false, false);
+        let mut open_settings = false;
+        let mut select: Option<String> = None;
+        if self.vault_settings {
+            ui.horizontal(|ui| {
+                if action_btn(ui, ico::ARROW_LEFT, "Volver", false, true, Some(120.0)) {
+                    self.vault_settings = false;
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Ajustes de la bodega").size(16.0).color(theme::TEXT).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_btn(ui, ico::LOCK_KEY, "Bloquear", false, true, Some(130.0)) {
+                        lock_now = true;
+                    }
+                });
+            });
+            ui.add_space(14.0);
+            if let Some((m, ok)) = self.vault_msg.clone() {
+                ui.label(RichText::new(m).size(13.0).color(if ok { theme::GREEN } else { theme::AMBER }));
+                ui.add_space(8.0);
+            }
+            if self.ui_vault_security(ui) {
+                do_export = true;
+            }
+        }
+        if !self.vault_settings {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.vault_search)
@@ -4617,8 +4695,8 @@ impl ValkorguardApp {
                     lock_now = true;
                 }
                 ui.add_space(6.0);
-                if action_btn(ui, ico::DOWNLOAD_SIMPLE, "Copia de seguridad", false, true, Some(190.0)) {
-                    do_export = true;
+                if action_btn(ui, ico::GEAR, "Ajustes", false, true, Some(120.0)) {
+                    open_settings = true;
                 }
             });
         });
@@ -4629,11 +4707,12 @@ impl ValkorguardApp {
         }
         if let Some((_, at)) = &self.vault_clip {
             let left = 30u64.saturating_sub(at.elapsed().as_secs());
-            ui.label(RichText::new(format!("Copiado. El portapapeles se borrará en {left} s.")).size(12.5).color(theme::MUTED));
-            ui.add_space(8.0);
+            if self.vault.is_some() && !self.vault_settings {
+                ui.label(RichText::new(format!("Copiado. El portapapeles se borrará en {left} s.")).size(12.5).color(theme::MUTED));
+                ui.add_space(8.0);
+            }
         }
 
-        let mut select: Option<String> = None;
         ui.horizontal_top(|ui| {
             // Lista
             let list_w = 270.0;
@@ -4641,6 +4720,7 @@ impl ValkorguardApp {
                 theme::card().show(ui, |ui| {
                     ui.set_min_width(list_w - 34.0);
                     ui.set_max_width(list_w - 34.0);
+                    ui.set_min_height((ui.clip_rect().bottom() - ui.cursor().top() - 40.0).clamp(220.0, 900.0));
                     ui.label(RichText::new(format!("{} entradas", filtered.len())).size(12.0).color(theme::DIM));
                     ui.add_space(6.0);
                     if filtered.is_empty() {
@@ -4671,8 +4751,11 @@ impl ValkorguardApp {
             });
         });
 
-        ui.add_space(16.0);
-        self.ui_vault_security(ui);
+        }
+        if open_settings {
+            self.vault_settings = true;
+            self.vault_msg = None;
+        }
 
         if let Some(id) = select {
             self.vault_sel = Some(id.clone());
@@ -4760,43 +4843,68 @@ impl ValkorguardApp {
         }
     }
 
-    /// Tarjeta «Seguridad de la bodega»: frase de recuperación y cambio de contraseña maestra.
-    fn ui_vault_security(&mut self, ui: &mut Ui) {
+    /// Vista «Ajustes de la bodega»: frase de recuperación, contraseña maestra, copia de seguridad y archivo.
+    /// Devuelve true si se pidió una copia de seguridad.
+    fn ui_vault_security(&mut self, ui: &mut Ui) -> bool {
         let has_rec = crate::vault::has_recovery();
-        let (mut make_phrase, mut change) = (false, false);
-        theme::card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            card_heading(ui, ico::LOCK_KEY, "Seguridad de la bodega");
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(if has_rec { "Frase de recuperación activa" } else { "Sin frase de recuperación" }).size(13.5).color(if has_rec { theme::GREEN } else { theme::AMBER }).strong());
-                    helper_text(ui, if has_rec { "Si olvidas la contraseña maestra, usa «¿Olvidaste tu contraseña maestra?» al desbloquear." } else { "Si olvidas la contraseña maestra no podrás recuperar las claves." });
+        let (mut make_phrase, mut change, mut export) = (false, false, false);
+        let w = ui.available_width().min(760.0);
+        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(w);
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                card_heading(ui, ico::KEY, "Frase de recuperación");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(if has_rec { "Activa" } else { "Sin frase de recuperación" }).size(13.5).color(if has_rec { theme::GREEN } else { theme::AMBER }).strong());
+                        helper_text(ui, if has_rec { "Si olvidas la contraseña maestra, usa «¿Olvidaste tu contraseña maestra?» al desbloquear." } else { "Si olvidas la contraseña maestra no podrás recuperar las claves." });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if form_btn(ui, "", if has_rec { "Generar frase nueva" } else { "Crear frase de recuperación" }, false, true, if has_rec { 180.0 } else { 230.0 }) {
+                            make_phrase = true;
+                        }
+                    });
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if form_btn(ui, ico::KEY, if has_rec { "Generar frase nueva" } else { "Crear frase de recuperación" }, false, true, if has_rec { 180.0 } else { 230.0 }) {
-                        make_phrase = true;
+            });
+            ui.add_space(16.0);
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                card_heading(ui, ico::LOCK_KEY, "Cambiar la contraseña maestra");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let fw = ((ui.available_width() - 130.0 - 16.0) / 2.0).clamp(120.0, 300.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.vault_pw_new).password(true).desired_width((fw - 20.0).max(60.0)).min_size(Vec2::new(fw, FIELD_H)).vertical_align(egui::Align::Center).margin(Margin::symmetric(10, 6)).hint_text("Contraseña nueva"));
+                    ui.add(egui::TextEdit::singleline(&mut self.vault_pw_new2).password(true).desired_width((fw - 20.0).max(60.0)).min_size(Vec2::new(fw, FIELD_H)).vertical_align(egui::Align::Center).margin(Margin::symmetric(10, 6)).hint_text("Repite la nueva"));
+                    if form_btn(ui, "", "Cambiar", true, !self.vault_pw_new.is_empty(), 130.0) {
+                        change = true;
                     }
                 });
-            });
-            ui.add_space(12.0);
-            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, theme::CARD_BORDER));
-            ui.add_space(12.0);
-            ui.label(RichText::new("Cambiar la contraseña maestra").size(13.5).color(theme::TEXT).strong());
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let w = ((ui.available_width() - 150.0 - 16.0) / 2.0).clamp(120.0, 300.0);
-                ui.add(egui::TextEdit::singleline(&mut self.vault_pw_new).password(true).desired_width((w - 20.0).max(60.0)).min_size(Vec2::new(w, FIELD_H)).vertical_align(egui::Align::Center).margin(Margin::symmetric(10, 6)).hint_text("Contraseña nueva"));
-                ui.add(egui::TextEdit::singleline(&mut self.vault_pw_new2).password(true).desired_width((w - 20.0).max(60.0)).min_size(Vec2::new(w, FIELD_H)).vertical_align(egui::Align::Center).margin(Margin::symmetric(10, 6)).hint_text("Repite la nueva"));
-                if form_btn(ui, "", "Cambiar", true, !self.vault_pw_new.is_empty(), 130.0) {
-                    change = true;
+                if has_rec {
+                    ui.add_space(6.0);
+                    helper_text(ui, "Al cambiarla se crea una frase de recuperación nueva, y la anterior deja de valer.");
                 }
             });
-            if has_rec {
+            ui.add_space(16.0);
+            theme::card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                card_heading(ui, ico::DOWNLOAD_SIMPLE, "Copia de seguridad");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Archivo de la bodega").size(13.5).color(theme::TEXT));
+                        helper_text(ui, &crate::vault::vault_path().display().to_string());
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if form_btn(ui, "", "Guardar copia…", false, true, 160.0) {
+                            export = true;
+                        }
+                    });
+                });
                 ui.add_space(6.0);
-                helper_text(ui, "Al cambiarla se crea una frase de recuperación nueva, y la anterior deja de valer.");
-            }
+                helper_text(ui, "La copia es el mismo archivo cifrado y se puede abrir con KeePassXC con tu contraseña maestra.");
+            });
         });
         use zeroize::Zeroize;
         if make_phrase {
@@ -4834,6 +4942,7 @@ impl ValkorguardApp {
                 self.vault_pw_new2.zeroize();
             }
         }
+        export
     }
 
     fn vault_last_active_check(&mut self, ui: &Ui) {
@@ -4848,6 +4957,7 @@ impl ValkorguardApp {
         let Some(mut ed) = self.vault_edit.clone() else {
             theme::card().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.set_min_height((ui.clip_rect().bottom() - ui.cursor().top() - 40.0).clamp(220.0, 900.0));
                 ui.label(RichText::new("Elige una entrada de la lista o crea una nueva.").size(13.5).color(theme::MUTED));
             });
             return;
@@ -7297,6 +7407,17 @@ impl ValkorguardApp {
                 evs.push(e);
             }
         }
+        // Poda: solo 7 días y como máximo 200 alertas (también en memoria), una vez por minuto.
+        {
+            static LAST_PRUNE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            if now.saturating_sub(LAST_PRUNE.load(std::sync::atomic::Ordering::Relaxed)) >= 60 && !self.beh_alerts.iter().any(|a| a.status == 4) {
+                LAST_PRUNE.store(now, std::sync::atomic::Ordering::Relaxed);
+                let limit = Local::now() - chrono::Duration::days(7);
+                self.beh_alerts.retain(|a| a.status == 0 || chrono::DateTime::parse_from_rfc3339(&a.last).map(|d| d >= limit).unwrap_or(true));
+                self.beh_alerts.truncate(200);
+            }
+        }
         if !evs.is_empty() {
             let allow = crate::settings::load().behavior_allow;
             let mut n = 0;
@@ -7305,16 +7426,38 @@ impl ValkorguardApp {
                 if allow.iter().any(|a| a.eq_ignore_ascii_case(&e.allow_key)) {
                     continue;
                 }
-                if self.beh_alerts.iter().any(|a| a.status == 0 && a.ev.allow_key == e.allow_key) {
+                // Misma alerta (clave + detalle): se agrupa en una sola fila con contador.
+                let now_s = Local::now().to_rfc3339();
+                if let Some(pos) = self.beh_alerts.iter().position(|a| a.ev.allow_key == e.allow_key && a.ev.detail.eq_ignore_ascii_case(&e.detail)) {
+                    let busy_any = self.beh_alerts.iter().any(|a| a.status == 4);
+                    let was_resolved = self.beh_alerts[pos].status != 0 && self.beh_alerts[pos].status != 4;
+                    {
+                        let a = &mut self.beh_alerts[pos];
+                        a.count = a.count.saturating_add(1);
+                        a.last = now_s;
+                        if was_resolved {
+                            a.ev = e.clone();
+                            a.status = 0;
+                            a.note.clear();
+                        }
+                    }
+                    if !busy_any && pos > 0 {
+                        let it = self.beh_alerts.remove(pos);
+                        self.beh_alerts.insert(0, it);
+                    }
+                    if was_resolved {
+                        last = e.title.clone();
+                        n += 1;
+                    }
                     continue;
                 }
                 crate::applog(&format!("comportamiento: {} — {}", e.title, e.detail));
                 self.push(&format!("COMPORTAMIENTO: {}", e.title));
                 last = e.title.clone();
                 n += 1;
-                self.beh_alerts.insert(0, BehAlert { ev: e, when: Local::now().to_rfc3339(), status: 0, note: String::new() });
+                self.beh_alerts.insert(0, BehAlert { ev: e, when: now_s.clone(), status: 0, note: String::new(), count: 1, last: now_s });
             }
-            self.beh_alerts.truncate(60);
+            self.beh_alerts.truncate(200);
             if n == 1 {
                 tray::toast(&format!("Actividad sospechosa: {last}"));
             } else if n > 1 {
@@ -7471,9 +7614,16 @@ impl ValkorguardApp {
             ui.add_space(8.0);
             let mut act: Option<(usize, u8)> = None;
             let mut clear = false;
+            let mut clear_all = false;
+            let exp_id = egui::Id::new("beh_expanded");
+            let mut expanded = ui.data(|d| d.get_temp::<bool>(exp_id)).unwrap_or(false);
+            const BEH_SHOWN: usize = 6;
+            let shown = if expanded { self.beh_alerts.len() } else { BEH_SHOWN.min(self.beh_alerts.len()) };
+            let max_h = if expanded { 520.0 } else { f32::INFINITY };
+            egui::ScrollArea::vertical().id_salt("beh_list_scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
             theme::card().inner_margin(Margin::symmetric(0, 4)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                for (i, a) in self.beh_alerts.iter().enumerate() {
+                for (i, a) in self.beh_alerts.iter().enumerate().take(shown) {
                     if i > 0 {
                         let y = ui.cursor().top();
                         let r = ui.max_rect();
@@ -7513,7 +7663,11 @@ impl ValkorguardApp {
                                     ui.add_space(4.0);
                                     status_chip(ui, chip, col);
                                     ui.label(RichText::new("·").size(12.5).color(theme::DIM));
-                                    ui.label(RichText::new(relative_when(&a.when)).size(12.5).color(theme::MUTED));
+                                    if a.count > 1 {
+                                        ui.label(RichText::new(format!("{} veces · última {}", a.count, relative_when(&a.last))).size(12.5).color(theme::MUTED));
+                                    } else {
+                                        ui.label(RichText::new(relative_when(&a.when)).size(12.5).color(theme::MUTED));
+                                    }
                                 });
                                 if !a.note.is_empty() {
                                     let col = if a.status == 0 { theme::RED } else { theme::AMBER };
@@ -7540,13 +7694,25 @@ impl ValkorguardApp {
                     });
                 }
             });
+            });
             ui.add_space(8.0);
-            if self.beh_alerts.iter().any(|a| a.status != 0 && a.status != 4) {
-                ui.horizontal(|ui| {
-                    if text_btn(ui, "Limpiar resueltas", theme::ACCENT) {
-                        clear = true;
+            ui.horizontal(|ui| {
+                if self.beh_alerts.len() > BEH_SHOWN {
+                    let label = if expanded { "Ver menos".to_string() } else { format!("Ver todo ({})", self.beh_alerts.len()) };
+                    if text_btn(ui, &label, theme::ACCENT) {
+                        expanded = !expanded;
                     }
-                });
+                }
+                if self.beh_alerts.iter().any(|a| a.status != 0 && a.status != 4) && text_btn(ui, "Limpiar resueltas", theme::ACCENT) {
+                    clear = true;
+                }
+                if text_btn(ui, "Descartar todo", theme::MUTED) {
+                    clear_all = true;
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(exp_id, expanded));
+            if clear_all {
+                self.beh_alerts.retain(|a| a.status == 4);
             }
             if let Some((i, a)) = act {
                 self.beh_action(i, a);

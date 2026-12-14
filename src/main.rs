@@ -50,6 +50,12 @@ fn load_icon() -> IconData {
 pub fn applog(msg: &str) {
     let dir = PathBuf::from(r"C:\ProgramData\Valkorguard\logs");
     let _ = fs::create_dir_all(&dir);
+    // Rotación: pasado de 1 MB, el registro se guarda como .old (solo se conserva uno).
+    if let Ok(md) = fs::metadata(dir.join("valkorguard-app.log")) {
+        if md.len() > 1_000_000 {
+            let _ = fs::rename(dir.join("valkorguard-app.log"), dir.join("valkorguard-app.old.log"));
+        }
+    }
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -192,4 +198,22 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(ValkorguardApp::new(cc, start_hidden, standalone, show_splash)))),
     )
+}
+
+/// Borra informes de análisis (scan-*.log / .lst) con más de 30 días para que la carpeta de registros no crezca sin fin.
+pub fn prune_old_logs() {
+    let dir = PathBuf::from(r"C:\ProgramData\Valkorguard\logs");
+    let limit = std::time::Duration::from_secs(30 * 86400);
+    let Ok(rd) = fs::read_dir(&dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if !name.starts_with("scan-") {
+            continue;
+        }
+        if let Ok(age) = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed().unwrap_or_default()) {
+            if age > limit {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
 }

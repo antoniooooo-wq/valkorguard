@@ -468,7 +468,7 @@ fn download(url: &str, dest: &Path) -> Result<(), String> {
             "--retry",
             "1",
             "-A",
-            "Valkorguard/1.2.9",
+            "Valkorguard/1.2.10",
             "-o",
         ])
         .arg(&tmp)
@@ -838,7 +838,7 @@ fn http_ok(url: &str, expect: Option<&str>, secs: u64) -> bool {
         "--connect-timeout",
         "4",
         "-A",
-        "Valkorguard/1.2.9",
+        "Valkorguard/1.2.10",
         url,
     ]);
     match c.output() {

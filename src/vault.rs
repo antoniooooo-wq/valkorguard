@@ -11,6 +11,12 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
 pub fn vault_path() -> PathBuf {
+    // Solo para pruebas: VALKORGUARD_VAULT_DIR cambia la carpeta de la bodega.
+    if let Some(d) = std::env::var_os("VALKORGUARD_VAULT_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d).join("Bodega.kdbx");
+        }
+    }
     let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("Valkorguard").join("Bodega.kdbx")
 }
